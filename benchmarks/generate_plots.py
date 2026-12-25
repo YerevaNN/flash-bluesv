@@ -53,7 +53,7 @@ C_A100_BASE  = "#60A5FA"  # Light Blue (dashed)
 C_A100_FLASH = "#1D4ED8"  # Deep Blue (solid)
 C_B200_BASE  = "#FB923C"  # Light Orange (dashed)
 C_B200_FP32  = "#EA580C"  # Bold Orange (solid)
-C_B200_FP16  = "#991B1B"  # Deep Crimson (solid, FP16)
+C_B200_FP16  = "#E11D48"  # Vibrant Crimson/Rose (solid, FP16)
 
 # =========================================================================
 # Figure 1: 2x2 Grid Matching BlueQubit's Blog Post (FP32 & B200 FP16)
@@ -218,9 +218,9 @@ y_pos = np.arange(len(workloads)); h = 0.155
 for vals_b, off, col, lbl in [
     (sp_a100_32, -2.0*h, "#3B82F6", "A100 · FP32"),
     (sp_a100_64, -1.0*h, "#1E3A8A", "A100 · FP64"),
-    (sp_b200_16,  0.0*h, "#991B1B", "B200 · FP16 (vs FP32)"),
+    (sp_b200_16,  0.0*h, "#E11D48", "B200 · FP16 (vs FP32)"),
     (sp_b200_32, +1.0*h, "#F97316", "B200 · FP32"),
-    (sp_b200_64, +2.0*h, "#9A3412", "B200 · FP64"),
+    (sp_b200_64, +2.0*h, "#7C2D12", "B200 · FP64"),
 ]:
     rects = ax2.barh(y_pos + off, vals_b, height=h, color=col, label=lbl, edgecolor="white", linewidth=0.5, zorder=3)
     for rect, v in zip(rects, vals_b):
@@ -236,7 +236,7 @@ ax2.set_title("Same-GPU Speedup Across Circuit Families", fontsize=11.5, fontwei
 ax2.grid(True, axis="x", color="#E2E8F0", linewidth=0.8, zorder=1)
 ax2.spines["top"].set_visible(False); ax2.spines["right"].set_visible(False)
 ax2.legend(loc="lower right", frameon=True, facecolor="white", edgecolor="#E2E8F0", fontsize=8.3)
-ax2.text(0.01, -0.15, "*n=32 requires 16–64 GiB (OOM on A100-40GB); B200 FP16 also runs n=34 (64 GiB) in 2.11 s.",
+ax2.text(0.01, -0.15, "*n=32 requires 16–64 GiB (OOM on A100-40GB); B200 FP16 scales to n=35 (128 GiB) in 4.86 s.",
          transform=ax2.transAxes, fontsize=7.9, color="#64748B")
 
 fig.tight_layout()

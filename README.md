@@ -7,7 +7,7 @@ Just as FlashAttention keeps attention tiles resident in SRAM to eliminate HBM r
 It supports three precision modes:
 - **`precision="double"` (FP64):** IEEE-754 exact `complex128` via FP64 Tensor Cores (DMMA).
 - **`precision="single"` (FP32):** Machine-precision `complex64` via exact 2-slice Ozaki FP16→FP32 Tensor Cores.
-- **`precision="half"` (FP16, B200):** Ultrafast scaled `half2` (`4 B/amp`, **4.20×** over B200 `bluesv` / **13.5×** over A100 `bluesv`, **34 qubits on a single B200**) with **99.997%+ state fidelity** on 100-depth random circuits.
+- **`precision="half"` (FP16, B200):** Ultrafast scaled `half2` (`4 B/amp`, **4.20×** over B200 `bluesv` / **13.5×** over A100 `bluesv`, up to **35 qubits / 34.4B amplitudes** on a single B200) with **99.997%+ state fidelity** on 100-depth random circuits.
 
 > Built as a drop-in companion accelerator on top of unmodified [`BlueQubitDev/bluesv`](https://github.com/BlueQubitDev/bluesv) (reusing `bluesv.lower` and `bluesv.fusion`, verified directly against `bluesv.cirqsim.CirqRunner`). See BlueQubit's original post: [*Introducing bluesv*](https://www.bluequbit.io/blog/bluesv-state-vector-simulator).
 
@@ -32,7 +32,8 @@ All numbers are single-GPU (`1× NVIDIA A100-SXM4-40GB` or `1× NVIDIA B200-183G
 | **`randcirc n=28, d=100`** | FP16 *(vs FP32)* | `1.0450 s` | — | — | `0.3302 s` | **`0.0769 s`** | **4.29×** | **13.59×** |
 | **`randcirc n=30, d=100`** | FP16 *(vs FP32)* | `4.5470 s` | — | — | `1.4166 s` | **`0.3376 s`** | **4.20×** | **13.47×** |
 | **`randcirc n=32, d=30`** *(16 GiB)* | FP16 *(vs FP32)* | *OOM* | — | — | `1.9192 s` | **`0.4743 s`** | **4.05×** | — |
-| **`randcirc n=34, d=30`** *(64 GiB, 17.2B amps)* | FP16 | *OOM* | — | — | *128 GiB* | **`2.1067 s`** | — | — |
+| **`randcirc n=34, d=30`** *(64 GiB, 17.2B amps)* | FP16 *(vs FP32)* | *OOM* | — | — | `7.8764 s` | **`2.0973 s`** | **3.76×** | — |
+| **`randcirc n=35, d=30`** *(128 GiB, 34.4B amps)* | FP16 | *OOM* | — | — | *OOM (256 GiB)* | **`4.8607 s`** | — | — |
 | **`randcirc n=28, d=100`** | FP32 | `1.0450 s` | `0.4408 s` | **2.37×** | `0.3302 s` | **`0.1640 s`** | **2.01×** | **6.37×** |
 | **`randcirc n=30, d=100`** | FP32 | `4.5470 s` | `1.9038 s` | **2.39×** | `1.4166 s` | **`0.7170 s`** | **1.98×** | **6.34×** |
 | **`randcirc n=32, d=30`** *(32 GiB)* | FP32 | *OOM* | *OOM* | — | `1.9192 s` | **`1.0651 s`** | **1.80×** | — |

@@ -1,0 +1,52 @@
+[
+  {
+    "n": 31,
+    "depth": 30,
+    "amps": 2147483648,
+    "bluesv_fp32_s": 0.8877,
+    "flash_fp32_s": 0.4628,
+    "flash_fp16_s": 0.2258,
+    "fp16_stages": 14,
+    "fp16_compile_s": 1.554
+  },
+  {
+    "n": 32,
+    "depth": 30,
+    "amps": 4294967296,
+    "bluesv_fp32_s": 1.8459,
+    "flash_fp32_s": 1.0717,
+    "flash_fp16_s": 0.4629,
+    "fp16_stages": 13,
+    "fp16_compile_s": 0.051
+  },
+  {
+    "n": 33,
+    "depth": 30,
+    "amps": 8589934592,
+    "bluesv_fp32_s": 3.7829,
+    "flash_fp32_s": 1.9545,
+    "flash_fp16_s": 0.9806,
+    "fp16_stages": 16,
+    "fp16_compile_s": 0.053
+  },
+  {
+    "n": 34,
+    "depth": 30,
+    "amps": 17179869184,
+    "bluesv_fp32_s": 7.8764,
+    "flash_fp32_s": 4.2439,
+    "flash_fp16_s": 2.0973,
+    "fp16_stages": 16,
+    "fp16_compile_s": 0.055
+  },
+  {
+    "n": 35,
+    "depth": 30,
+    "amps": 34359738368,
+    "bluesv_fp32_s": null,
+    "flash_fp32_s": null,
+    "flash_fp16_s": 4.8607,
+    "fp16_stages": 16,
+    "fp16_compile_s": 0.057
+  }
+]
