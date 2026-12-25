@@ -28,16 +28,20 @@ from flash_bluesv.partitioner import (
     embed_to_4q,
     is_diagonal_dominated,
     is_zz_like,
+    pack_u16_fp16,
     pack_u16_gauss,
     pack_u16_tcgen05,
     partition_subcubes,
+    partition_subcubes_dense,
     split_controls,
 )
 from flash_bluesv.kernels import (
     get_amp_kernel,
+    get_blackwell_fp16_kernel,
     get_blackwell_tc_kernel,
     smem_bytes_amp,
     smem_bytes_bw,
+    smem_bytes_bw_fp16,
 )
 
 
@@ -371,33 +375,102 @@ class FlashCirqRunner:
     ):
         self.nqubits = int(nqubits)
         self.precision = precision
-        self.dtype = np.dtype(np.complex64 if precision == "single" else np.complex128)
         self.cc = _device_cc()
         self.use_blackwell_ts = (self.cc >= 100) if use_blackwell_tcgen05 is None else bool(use_blackwell_tcgen05)
 
-        if k_total is None:
-            if precision == "single":
-                k_total = 14 if self.use_blackwell_ts else 13
-            else:
-                k_total = 12
-        self.k_total = min(int(k_total), self.nqubits)
-
-        if n_low_contig is None:
-            n_low_contig = 3 if precision == "single" else 2
-        self.n_low_contig = min(int(n_low_contig), self.k_total)
-
-        if nt is None:
-            self.nt_tc = 512 if precision == "single" else 256
+        if precision == "half":
+            if not self.use_blackwell_ts:
+                raise RuntimeError("precision='half' requires a Blackwell (sm_100+) GPU.")
+            self.dtype = np.dtype(np.uint32)  # packed half2 {re, im}
+            self.scale = float(1 << min(14, self.nqubits // 2))
+            if k_total is None:
+                k_total = 15
+            self.k_total = min(int(k_total), self.nqubits)
+            if n_low_contig is None:
+                n_low_contig = 3
+            self.n_low_contig = min(int(n_low_contig), self.k_total)
+            self.nt_tc = 512
+            self.nt_gen = 256
+            self.sv = cp.empty(1 << self.nqubits, dtype=cp.uint32)
         else:
-            self.nt_tc = int(nt)
-        self.nt_gen = 256
+            self.dtype = np.dtype(np.complex64 if precision == "single" else np.complex128)
+            self.scale = 1.0
+            if k_total is None:
+                if precision == "single":
+                    k_total = 14 if self.use_blackwell_ts else 13
+                else:
+                    k_total = 12
+            self.k_total = min(int(k_total), self.nqubits)
 
-        self.sv = cp.empty(1 << self.nqubits, dtype=self.dtype)
+            if n_low_contig is None:
+                n_low_contig = 3 if precision == "single" else 2
+            self.n_low_contig = min(int(n_low_contig), self.k_total)
+
+            if nt is None:
+                self.nt_tc = 512 if precision == "single" else 256
+            else:
+                self.nt_tc = int(nt)
+            self.nt_gen = 256
+            self.sv = cp.empty(1 << self.nqubits, dtype=self.dtype)
+
         self.stages: List[CompiledStage] = []
         self.measured = []
 
     def compile(self, circuit):
         raw_ops, self.measured = lower_circuit(circuit, self.nqubits, np.dtype(np.complex128), fusion_max_qubits=0)
+        if self.precision == "half":
+            ops_4q = bluesv_fuse(raw_ops, self.nqubits, max_qubits=4, dtype=np.dtype(np.complex128))
+            raw_stages = partition_subcubes_dense(ops_4q, self.nqubits, self.k_total, self.n_low_contig)
+            self.stages = []
+            for loc_q, g_nodes in raw_stages:
+                k = len(loc_q)
+                loc_map = {q: i for i, q in enumerate(loc_q)}
+                ext_q = [q for q in range(self.nqubits) if q not in loc_map]
+                n_low = 0
+                while n_low < k and loc_q[n_low] == n_low:
+                    n_low += 1
+                hi_start = -1
+                if n_low < k:
+                    hi = loc_q[n_low:]
+                    if all(hi[i] == hi[0] + i for i in range(len(hi))):
+                        hi_start = hi[0]
+                bmap = np.zeros(1, dtype=BMAP_DTYPE)
+                bmap["n_ext"][0] = len(ext_q)
+                for i, q in enumerate(ext_q):
+                    bmap["ext_pos"][0, i] = q
+                for i, q in enumerate(loc_q):
+                    bmap["loc_pos"][0, i] = q
+                bmap["n_low_contig"][0] = n_low
+                bmap["hi_contig_start"][0] = hi_start
+
+                op_list, b_chunks, b_off = [], [], 0
+                for nd in g_nodes:
+                    if len(nd.targets) == 4:
+                        mat16 = nd.matrix
+                        lt = tuple(loc_map[q] for q in nd.targets)
+                    else:
+                        mat16, lt = embed_to_4q(nd, loc_map, k)
+                    st = sorted(lt)
+                    b_chunks.append(pack_u16_fp16(mat16))
+                    op_list.append((b_off, lt[0], lt[1], lt[2], lt[3], st[0], st[1], st[2], st[3]))
+                    b_off += 1024
+                _, nt_fp16, smem_fp16 = get_blackwell_fp16_kernel(k)
+                self.stages.append(CompiledStage(
+                    kind="tc4q_bw_fp16",
+                    k_total=k,
+                    n_ops=len(op_list),
+                    ops_dev=cp.asarray(np.array(op_list, dtype=TC4_OP_DTYPE)),
+                    params_dev=cp.zeros(1, dtype=np.float16),
+                    tc_u_dev=cp.asarray(np.concatenate(b_chunks)),
+                    diag_dev=cp.zeros(1, dtype=DIAG_OP_DTYPE),
+                    zz_edges_dev=cp.zeros(1, dtype=np.int32),
+                    bmap_np=bmap,
+                    grid=1 << (self.nqubits - k),
+                    nt=nt_fp16,
+                    smem_bytes=smem_fp16,
+                ))
+            return self.stages
+
         diag_dom = is_diagonal_dominated(raw_ops)
         if diag_dom:
             ops_to_pack = raw_ops
@@ -412,7 +485,6 @@ class FlashCirqRunner:
             )
             for loc_q, g_nodes in raw_stages
         ]
-        # Pre-warm NVRTC kernels so compile() includes JIT overhead
         for st in self.stages:
             if st.kind == "tc4q_bw":
                 get_blackwell_tc_kernel(st.k_total)
@@ -423,6 +495,27 @@ class FlashCirqRunner:
         return self.stages
 
     def apply_all(self, initial_state=None):
+        if self.precision == "half":
+            if initial_state is None:
+                self.sv.fill(0)
+                h0 = int(np.array([self.scale, 0.0], dtype=np.float16).view(np.uint32)[0])
+                self.sv[0] = h0
+            else:
+                arr = np.asarray(initial_state, dtype=np.complex64)
+                h2 = np.empty((arr.size, 2), dtype=np.float16)
+                h2[:, 0] = (arr.real * self.scale).astype(np.float16)
+                h2[:, 1] = (arr.imag * self.scale).astype(np.float16)
+                self.sv[:] = cp.asarray(h2.view(np.uint32).reshape(-1))
+            for st in self.stages:
+                kern, nt, smem = get_blackwell_fp16_kernel(st.k_total)
+                kern(
+                    (st.grid,),
+                    (nt,),
+                    (self.sv, st.ops_dev, np.int32(st.n_ops), st.tc_u_dev, st.bmap_np),
+                    shared_mem=smem,
+                )
+            return self.sv
+
         if initial_state is None:
             self.sv.fill(0)
             self.sv[0] = 1.0
@@ -460,3 +553,10 @@ class FlashCirqRunner:
                     shared_mem=st.smem_bytes,
                 )
         return self.sv
+
+    def to_complex64(self) -> cp.ndarray:
+        """Convert scaled FP16 (half2) state vector on GPU to normalized complex64."""
+        if self.precision != "half":
+            return self.sv.astype(cp.complex64)
+        h = self.sv.view(cp.float16).reshape(-1, 2).astype(cp.float32) * np.float32(1.0 / self.scale)
+        return (h[:, 0] + 1j * h[:, 1]).astype(cp.complex64)

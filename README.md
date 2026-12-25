@@ -1,17 +1,22 @@
 # flash-bluesv
 
-**IO-aware sub-cube Tensor Core megakernels accelerating [BlueQubit's `bluesv`](https://github.com/BlueQubitDev/bluesv) exact quantum state-vector simulator on NVIDIA A100 (Ampere) and B200 (Blackwell).**
+**IO-aware sub-cube Tensor Core megakernels accelerating [BlueQubit's `bluesv`](https://github.com/BlueQubitDev/bluesv) quantum state-vector simulator on NVIDIA A100 (Ampere) and B200 (Blackwell).**
 
-Just as FlashAttention keeps attention tiles resident in SRAM to eliminate HBM round-trips and feed Tensor Cores directly, `flash-bluesv` partitions quantum circuits into **shared-memory / Tensor-Memory (TMEM) resident sub-cubes** and executes fused 4-qubit unitaries on **Ampere `mma.sync`** and **Blackwell `tcgen05.mma`** Tensor Cores — while preserving **strict machine-precision accuracy** in both FP32 (`complex64`, Ozaki 2-slice FP16→FP32) and FP64 (`complex128`, IEEE-754 exact DMMA).
+Just as FlashAttention keeps attention tiles resident in SRAM to eliminate HBM round-trips and feed Tensor Cores directly, `flash-bluesv` partitions quantum circuits into **shared-memory / Tensor-Memory (TMEM) resident sub-cubes** and executes fused 4-qubit unitaries on **Ampere `mma.sync`** and **Blackwell `tcgen05.mma`** Tensor Cores.
 
-> Built as a drop-in companion accelerator on top of unmodified [`BlueQubitDev/bluesv`](https://github.com/BlueQubitDev/bluesv) (reusing `bluesv.lower` and `bluesv.fusion`, verified directly against `bluesv.cirqsim.CirqRunner`). See BlueQubit's original announcement: [*Introducing bluesv*](https://www.bluequbit.io/blog/bluesv-state-vector-simulator).
+It supports three precision modes:
+- **`precision="double"` (FP64):** IEEE-754 exact `complex128` via FP64 Tensor Cores (DMMA).
+- **`precision="single"` (FP32):** Machine-precision `complex64` via exact 2-slice Ozaki FP16→FP32 Tensor Cores.
+- **`precision="half"` (FP16, B200):** Ultrafast scaled `half2` (`4 B/amp`, **4.20×** over B200 `bluesv` / **13.5×** over A100 `bluesv`, **34 qubits on a single B200**) with **99.997%+ state fidelity** on 100-depth random circuits.
+
+> Built as a drop-in companion accelerator on top of unmodified [`BlueQubitDev/bluesv`](https://github.com/BlueQubitDev/bluesv) (reusing `bluesv.lower` and `bluesv.fusion`, verified directly against `bluesv.cirqsim.CirqRunner`). See BlueQubit's original post: [*Introducing bluesv*](https://www.bluequbit.io/blog/bluesv-state-vector-simulator).
 
 ---
 
 ## Performance Highlights (Single GPU)
 
 <p align="center">
-  <img src="assets/fig1_blog_comparison_fp32.png" alt="flash-bluesv vs bluesv on A100 and B200 (FP32)" width="95%">
+  <img src="assets/fig1_blog_comparison_fp32.png" alt="flash-bluesv vs bluesv on A100 and B200" width="95%">
 </p>
 
 <p align="center">
@@ -24,12 +29,15 @@ All numbers are single-GPU (`1× NVIDIA A100-SXM4-40GB` or `1× NVIDIA B200-183G
 
 | Workload | Precision | A100 `bluesv` | A100 `flash-bluesv` | **A100 Speedup** | B200 `bluesv` | B200 `flash-bluesv` | **B200 Speedup** | **B200 vs A100 `bluesv`** |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`randcirc n=28, d=100`** | FP16 *(vs FP32)* | `1.0450 s` | — | — | `0.3302 s` | **`0.0769 s`** | **4.29×** | **13.59×** |
+| **`randcirc n=30, d=100`** | FP16 *(vs FP32)* | `4.5470 s` | — | — | `1.4166 s` | **`0.3376 s`** | **4.20×** | **13.47×** |
+| **`randcirc n=32, d=30`** *(16 GiB)* | FP16 *(vs FP32)* | *OOM* | — | — | `1.9192 s` | **`0.4743 s`** | **4.05×** | — |
+| **`randcirc n=34, d=30`** *(64 GiB, 17.2B amps)* | FP16 | *OOM* | — | — | *128 GiB* | **`2.1067 s`** | — | — |
 | **`randcirc n=28, d=100`** | FP32 | `1.0450 s` | `0.4408 s` | **2.37×** | `0.3302 s` | **`0.1640 s`** | **2.01×** | **6.37×** |
 | **`randcirc n=30, d=100`** | FP32 | `4.5470 s` | `1.9038 s` | **2.39×** | `1.4166 s` | **`0.7170 s`** | **1.98×** | **6.34×** |
-| **`randcirc n=30, d=10`** | FP32 | `0.5403 s` | `0.1368 s` | **3.95×** | `0.1527 s` | **`0.0965 s`** | **1.58×** | **5.60×** |
-| **`randcirc n=32, d=30`** *(32 GiB)* | FP32 | *OOM (40 GB)* | *OOM* | — | `1.9192 s` | **`1.0651 s`** | **1.80×** | — |
+| **`randcirc n=32, d=30`** *(32 GiB)* | FP32 | *OOM* | *OOM* | — | `1.9192 s` | **`1.0651 s`** | **1.80×** | — |
 | **`randcirc n=30, d=100`** | FP64 | `9.2360 s` | `3.5830 s` | **2.58×** | `3.3798 s` | **`1.6733 s`** | **2.02×** | **5.52×** |
-| **`randcirc n=32, d=30`** *(64 GiB)* | FP64 | *OOM (40 GB)* | *OOM* | — | `4.4695 s` | **`2.0863 s`** | **2.14×** | — |
+| **`randcirc n=32, d=30`** *(64 GiB)* | FP64 | *OOM* | *OOM* | — | `4.4695 s` | **`2.0863 s`** | **2.14×** | — |
 | **`QFT n=28`** | FP32 | `0.3562 s` | `0.0317 s` | **11.23×** | `0.1010 s` | **`0.0239 s`** | **4.23×** | **14.90×** |
 | **`QFT n=28`** | FP64 | `0.7124 s` | `0.0729 s` | **9.77×** | `0.2536 s` | **`0.0346 s`** | **7.33×** | **20.59×** |
 | **`QAOA p=5, n=28`** | FP32 | `0.2554 s` | `0.1381 s` | **1.85×** | `0.0710 s` | **`0.0553 s`** | **1.28×** | **4.62×** |
@@ -39,76 +47,74 @@ All numbers are single-GPU (`1× NVIDIA A100-SXM4-40GB` or `1× NVIDIA B200-183G
 
 ---
 
-## Machine-Precision Accuracy Verification
+## Accuracy Verification
 
-We never trade accuracy for speed (no pure FP16 or TF32 approximations). Every circuit is verified directly against unmodified `bluesv.cirqsim.CirqRunner`:
+Every mode is verified directly against unmodified `bluesv.cirqsim.CirqRunner`.
 
-### Full 9-Circuit Verification Suite (`n = 12–20`)
+### Exact Modes: FP32 & FP64 (9-Circuit Suite + Large-Scale Audit)
 
-| Circuit | FP32 Max Error (`\|ψ - ψ_ref\|∞`) | FP32 Infidelity (`1 - \|⟨ψ\|ψ_ref⟩\|²`) | FP64 Max Error | Status |
+| Circuit | FP32 Max Error (`\|ψ - ψ_ref\|∞`) | FP32 Infidelity (`1 - F`) | FP64 Max Error | Status |
 |---|---:|---:|---:|:---:|
 | `randcirc_12_d10` | `2.91e-07` | `4.45e-06` | `3.15e-17` | **PASS** |
 | `randcirc_16_d30` | `5.41e-07` | `1.88e-05` | `4.91e-17` | **PASS** |
 | `randcirc_20_d50` | `9.22e-07` | `4.12e-05` | `3.82e-17` | **PASS** |
+| `randcirc_26_d50` *(67.1M amps)* | `1.19e-06` | `4.78e-05` | `≤ 1e-16` | **PASS** |
+| `randcirc_28_d100` *(268.4M amps)* | `1.83e-06` | `8.08e-05` | — | **PASS** |
 | `qft_16` / `qft_20` | `≤ 6.99e-10` | `≤ 1.07e-06` | **`0.00e+00`** | **PASS** |
 | `qaoa_16` / `qaoa_20` | `≤ 1.56e-08` | `≤ 3.18e-06` | `≤ 2.40e-17` | **PASS** |
 | `qv_16` / `qv_20` | `≤ 8.20e-07` | `≤ 2.62e-05` | `≤ 4.10e-17` | **PASS** |
 
-### Large-Scale Accuracy Audit (`n = 26–28`, up to 268M amplitudes, Single B200)
+### Fast Mode: FP16 (`precision="half"`, B200)
 
-| Circuit | Amplitudes | Precision | Max Error | L2 Error | Infidelity | Status |
-|---|---:|---:|---:|---:|---:|:---:|
-| `randcirc n=26, d=50` | 67,108,864 | FP32 (`tcgen05` TS) | `1.192e-06` | `2.292e-03` | `4.780e-05` | **PASS** |
-| `randcirc n=28, d=100` | 268,435,456 | FP32 (`tcgen05` TS) | `1.830e-06` | `6.895e-03` | `8.082e-05` | **PASS** |
-| `randcirc n=26, d=50` | 67,108,864 | FP64 (DMMA) | `≤ 1e-16` | `≤ 1e-13` | `≤ 1e-15` | **PASS** |
+FP16 stores the state vector as scaled `half2` (`S = 2^min(14, n//2)` keeps amplitudes $O(1)$ to prevent FP16 subnormal underflow even at 34 qubits) and accumulates in FP32 inside TMEM.
+
+| Circuit | State Fidelity ($F$) | Infidelity ($1 - F$) | Prob. TVD | Linear XEB (vs exact) |
+|---|---:|---:|---:|---:|
+| `randcirc n=16, d=10` | `0.999998` | `1.61e-06` | `0.0006` | `4.7383` (`4.7385`) |
+| `randcirc n=20, d=100` | `0.999981` | `1.87e-05` | `0.0022` | `1.0000` (`1.0000`) |
+| `randcirc n=26, d=100` | `0.999976` | `2.44e-05` | `0.0025` | `1.0007` (`1.0007`) |
+| `randcirc n=28, d=100` *(268.4M amps)* | **`0.999973`** | **`2.71e-05`** | **`0.0026`** | **`1.0005` (`1.0006`)** |
+
+*When to use FP16:* Ideal for random circuit sampling (XEB), hardware/MPS validation, and 34-qubit single-GPU runs where 99.997%+ fidelity and ~0.26% TVD are far tighter than experimental or tensor-network noise. Use `precision="single"` or `"double"` for high-precision phase estimation or quantum chemistry.
 
 ---
 
 ## How `flash-bluesv` Works
 
 1. **Commutation-Aware Sub-Cube Partitioning (`partitioner.py`):**
-   Instead of streaming the entire state vector through HBM for every 4-qubit fused gate (`357` HBM passes for `randcirc n=30 d=100`), we build a commutation-aware DAG and partition gates into `k`-qubit sub-cubes (`k = 13` or `14`, i.e., `8,192–16,384` amplitudes resident in shared memory). This cuts global HBM passes by **~7×** on random brickwork (`357 → 52` stages) and **~20×** on QFT (`110 → 5` stages).
-2. **Exact FP32 & FP64 Tensor Core Execution (`kernels.py`):**
-   - **Blackwell (`sm_100+`, B200) FP32:** Uses 5th-gen `tcgen05.mma.cta_group::1.kind::f16` in **TS mode** — split FP16 operand `A` is written directly from registers into **Tensor Memory (TMEM)** via `tcgen05.st`, eliminating `smem_A` and cutting shared memory traffic **2.05×** (`106.5` eff. FP32 TFLOP/s on 4Q, `155.4` TFLOP/s on 5Q, `188.5` TFLOP/s on 6Q, `0 B` local-memory spill).
-   - **Ampere/Hopper (`sm_80–sm_90`, A100) FP32:** Uses 2-way Ozaki FP16-split Gauss complex GEMM on `mma.sync.aligned.m16n8k16` (`50.5` eff. FP32 TFLOP/s on A100, `0 B` spill).
-   - **All GPUs FP64:** Uses IEEE-754 exact Gauss complex GEMM on `mma.sync.aligned.m8n8k4` (`19.6` eff. FP64 TFLOP/s on A100, `38.3` TFLOP/s on B200, `0 B` spill).
+   Partitions fused gates into `k`-qubit sub-cubes (`k = 13`–`15`, i.e., `8,192–32,768` amplitudes resident in shared memory), cutting global HBM passes by **~7×–10×** on random brickwork (`357 → 37–52` stages) and **~20×** on QFT (`110 → 5` stages).
+2. **Native Ampere & Blackwell Tensor Core Kernels (`kernels.py`):**
+   - **Blackwell (`sm_100a`, B200):** Uses 5th-gen `tcgen05.mma.cta_group::1.kind::f16` in **TS mode** — operand `A` is written directly from registers into **Tensor Memory (TMEM)** via `tcgen05.st`, eliminating `smem_A` and cutting SMEM traffic **2.05×** (`0 B` spill). In FP16 mode, all 512 TMEM columns are double-buffered so packing and storing overlap directly with asynchronous `tcgen05.mma` execution (**243 TFLOP/s** on 4Q).
+   - **Ampere/Hopper (`sm_80–sm_90`, A100):** Uses zero-spill 2-way Ozaki Gauss `mma.sync.m16n8k16` for FP32 (`50.5` eff. TFLOP/s) and IEEE-754 exact `mma.sync.m8n8k4` DMMA for FP64 (`19.6` TFLOP/s on A100, `38.3` TFLOP/s on B200).
 3. **Diagonal-Preserving Super-Ops (QFT & QAOA):**
-   Diagonal-heavy circuits skip dense 4Q blow-up and fuse entire layers of diagonal/controlled-phase gates into shared-memory cached `OP_DIAG_SUPER` and parity-table `OP_ZZ_LAYER` passes.
+   Fuses entire layers of diagonal/controlled-phase gates into shared-memory cached `OP_DIAG_SUPER` and parity-table `OP_ZZ_LAYER` passes.
 
 ---
 
 ## Installation & Quickstart
-
-### Prerequisites
-- NVIDIA GPU with Compute Capability `>= 8.0` (Ampere A100, Hopper H100, or Blackwell B200)
-- CUDA 12.x runtime + NVRTC (`cupy-cuda12x`)
-- [`BlueQubitDev/bluesv`](https://github.com/BlueQubitDev/bluesv)
 
 ```bash
 pip install git+https://github.com/BlueQubitDev/bluesv.git
 pip install -e .
 ```
 
-### Drop-in Usage
-
 ```python
 import cirq
 from flash_bluesv import FlashCirqRunner
 
-# Build any Cirq circuit
 qubits = cirq.LineQubit.range(28)
 circuit = cirq.Circuit(cirq.H.on_each(*qubits))
 
 # Auto-detects A100 (mma.sync) vs B200 (tcgen05.mma + TMEM)
-runner = FlashCirqRunner(nqubits=28, precision="single")  # or "double"
+runner = FlashCirqRunner(nqubits=28, precision="single")  # "double", "single", or "half" (B200)
 runner.compile(circuit)
-state_vector = runner.apply_all()  # CuPy complex64 / complex128 array on GPU
+state_vector = runner.apply_all()  # for precision="half", call runner.to_complex64() to read out
 ```
 
 ### Run Accuracy Tests & Benchmarks
 
 ```bash
-# Verify all 9 accuracy checks against unmodified bluesv (FP32 and FP64)
+# Verify accuracy against unmodified bluesv
 python benchmarks/verify_and_bench.py --precision single --verify-only
 python benchmarks/verify_and_bench.py --precision double --verify-only
 
@@ -127,8 +133,8 @@ python benchmarks/generate_plots.py
 flash-bluesv/
 ├── src/flash_bluesv/
 │   ├── __init__.py          # Exports FlashCirqRunner (and CirqRunner alias)
-│   ├── runner.py            # Unified runner with automatic A100/B200 & dense/diag dispatch
-│   ├── partitioner.py       # Commutation-aware DAG, sub-cube partitioner, Tensor Core packers
+│   ├── runner.py            # Unified runner (auto-dispatches A100/B200, FP64/FP32/FP16, dense/diag)
+│   ├── partitioner.py       # Commutation-aware DAG, sub-cube partitioners, Tensor Core packers
 │   └── kernels.py           # CUDA/PTX megakernels (Ampere mma.sync & Blackwell tcgen05.mma)
 ├── benchmarks/
 │   ├── circuits.py          # Random brickwork (U3+CZ), QFT, QAOA p=5, QV generators

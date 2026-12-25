@@ -285,6 +285,66 @@ def partition_subcubes(ops_records, nqubits: int, k_total: int, n_low_contig: in
     return stages
 
 
+def partition_subcubes_dense(ops_records, nqubits: int, k_total: int, n_low_contig: int):
+    """Dense-only sub-cube partitioner: every target of every gate must be local."""
+    k_total = min(k_total, nqubits)
+    n_low_contig = min(n_low_contig, k_total)
+    low_fixed = set(range(n_low_contig))
+
+    nodes, preds, succs = build_dag(ops_records)
+    n = len(nodes)
+    in_deg = [len(preds[i]) for i in range(n)]
+    done = [False] * n
+    ready = sorted(i for i in range(n) if in_deg[i] == 0)
+
+    stages = []
+    remaining = n
+    base_windows = [frozenset(range(k_total))]
+    k_high = k_total - n_low_contig
+    if k_high > 0 and nqubits > k_total:
+        for start in range(n_low_contig, nqubits - k_high + 1):
+            base_windows.append(frozenset(low_fixed | set(range(start, start + k_high))))
+
+    def pull(loc_set):
+        local_in = {}
+        queue = [g for g in ready if all(q in loc_set for q in nodes[g].targets)]
+        visited = set(queue)
+        head = 0
+        while head < len(queue):
+            g = queue[head]
+            head += 1
+            for s in succs[g]:
+                d = local_in.get(s, in_deg[s]) - 1
+                local_in[s] = d
+                if d == 0 and s not in visited and all(q in loc_set for q in nodes[s].targets):
+                    visited.add(s)
+                    queue.append(s)
+        return queue
+
+    while remaining > 0:
+        best_loc, best_pulled = None, []
+        for cand in base_windows:
+            pulled = pull(cand)
+            if len(pulled) > len(best_pulled):
+                best_loc, best_pulled = cand, pulled
+        if not best_pulled:
+            s_set = set(low_fixed) | set(nodes[ready[0]].targets)
+            for q in range(nqubits):
+                if len(s_set) >= k_total:
+                    break
+                s_set.add(q)
+            best_loc = frozenset(s_set)
+            best_pulled = pull(best_loc)
+        for g in best_pulled:
+            done[g] = True
+            remaining -= 1
+            for s in succs[g]:
+                in_deg[s] -= 1
+        ready = sorted(i for i in range(n) if not done[i] and in_deg[i] == 0)
+        stages.append((sorted(best_loc), [nodes[g] for g in best_pulled]))
+    return stages
+
+
 def embed_to_4q(nd: GateNode, loc_map: dict, k_total: int) -> Tuple[np.ndarray, Tuple[int, int, int, int]]:
     """Pad an uncontrolled 1Q/2Q/3Q local gate to 4Q by tensoring with I on unused local qubits."""
     lt = [loc_map[q] for q in nd.targets]
@@ -364,4 +424,18 @@ def pack_u16_tcgen05(U16: np.ndarray) -> np.ndarray:
     )
     for i, m in enumerate(mats):
         out[i, _CORE_DST] = m.reshape(-1)
+    return out.reshape(-1)
+
+
+def pack_u16_fp16(U16: np.ndarray) -> np.ndarray:
+    """Pack 16x16 complex128 unitary U16 into 2 core-matrix [32, 16] FP16 blocks (1024 halves = 2048 B)
+    for Blackwell pure-FP16 tcgen05.mma TS mode:
+      +0   (512 halves): [Ur0; Ui0]
+      +512 (512 halves): [-Ui0; Ur0]
+    """
+    Ur0 = U16.real.astype(np.float16)
+    Ui0 = U16.imag.astype(np.float16)
+    out = np.empty((2, 512), dtype=np.float16)
+    out[0, _CORE_DST] = np.vstack([Ur0, Ui0]).reshape(-1)
+    out[1, _CORE_DST] = np.vstack([-Ui0, Ur0]).reshape(-1)
     return out.reshape(-1)

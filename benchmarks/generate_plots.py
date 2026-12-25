@@ -1,4 +1,12 @@
-"""Regenerate README benchmark figures from results/*.json."""
+"""Regenerate README benchmark figures from results/*.json.
+
+Intuitive visual encoding:
+- Color = GPU hardware (Blue = A100, Orange-Red = B200)
+- Line style / saturation = Simulator & precision:
+  - Dashed + hollow circles = unmodified bluesv (FP32 / FP64 baseline)
+  - Solid + filled circles  = flash-bluesv (exact FP32 / FP64)
+  - Solid + deep crimson triangles = flash-bluesv (FP16 on B200)
+"""
 import json
 import os
 import numpy as np
@@ -28,6 +36,7 @@ a100_qft_64   = load_map("a100_flash_qft_fp64.json")
 
 b200_base_32  = load_map("b200_bluesv_fp32.json")
 b200_flash_32 = load_map("b200_flash_fp32.json")
+b200_flash_16 = load_map("b200_flash_fp16.json")
 b200_qaoa_32  = load_map("b200_flash_qaoa_fp32.json")
 b200_base_64  = load_map("b200_bluesv_fp64.json")
 b200_flash_64 = load_map("b200_flash_fp64.json")
@@ -40,19 +49,23 @@ plt.rcParams.update({
     "axes.linewidth": 0.9,
 })
 
-C_A100_BASE  = "#60A5FA"
-C_A100_FLASH = "#1D4ED8"
-C_B200_BASE  = "#FB923C"
-C_B200_FLASH = "#C2410C"
+C_A100_BASE  = "#60A5FA"  # Light Blue (dashed)
+C_A100_FLASH = "#1D4ED8"  # Deep Blue (solid)
+C_B200_BASE  = "#FB923C"  # Light Orange (dashed)
+C_B200_FP32  = "#EA580C"  # Bold Orange (solid)
+C_B200_FP16  = "#991B1B"  # Deep Crimson (solid, FP16)
 
-# Figure 1: 2x2 Grid Matching BlueQubit's Blog Post (FP32, A100 & B200)
-fig, axes = plt.subplots(2, 2, figsize=(11.2, 9.6), dpi=300, facecolor="white")
+# =========================================================================
+# Figure 1: 2x2 Grid Matching BlueQubit's Blog Post (FP32 & B200 FP16)
+# =========================================================================
+fig, axes = plt.subplots(2, 2, figsize=(11.4, 9.8), dpi=300, facecolor="white")
 qs = [22, 26, 28, 30]
 series_cfg = [
-    ("A100 · bluesv (baseline)", a100_base_32,  C_A100_BASE,  "--", "o", 2.0, "white"),
-    ("A100 · flash-bluesv",      a100_flash_32, C_A100_FLASH, "-",  "o", 2.6, C_A100_FLASH),
-    ("B200 · bluesv (baseline)", b200_base_32,  C_B200_BASE,  "--", "o", 2.0, "white"),
-    ("B200 · flash-bluesv",      b200_flash_32, C_B200_FLASH, "-",  "o", 2.6, C_B200_FLASH),
+    ("A100 · bluesv (FP32)",       a100_base_32,  C_A100_BASE,  "--", "o", 2.0, "white"),
+    ("A100 · flash-bluesv (FP32)", a100_flash_32, C_A100_FLASH, "-",  "o", 2.5, C_A100_FLASH),
+    ("B200 · bluesv (FP32)",       b200_base_32,  C_B200_BASE,  "--", "o", 2.0, "white"),
+    ("B200 · flash-bluesv (FP32)", b200_flash_32, C_B200_FP32,  "-",  "o", 2.5, C_B200_FP32),
+    ("B200 · flash-bluesv (FP16)", b200_flash_16, C_B200_FP16,  "-",  "^", 2.6, C_B200_FP16),
 ]
 panels = [
     (0, 0, 10,  False, "Simulation only · depth 10"),
@@ -70,15 +83,22 @@ for r, c, depth, e2e, title in panels:
         vals[label] = y
         ax.plot(
             qs, y, label=label, color=color, linestyle=ls, marker=mk,
-            linewidth=lw, markersize=6.8, markerfacecolor=mfc,
+            linewidth=lw, markersize=6.8 if mk == "o" else 7.2,
+            markerfacecolor=mfc,
             markeredgecolor=color if mfc == "white" else "white",
-            markeredgewidth=1.4 if mfc == "white" else 1.0,
-            zorder=5 if ls == "-" else 4,
+            markeredgewidth=1.4 if mfc == "white" else 0.9,
+            zorder=6 if mk == "^" else (5 if ls == "-" else 4),
         )
     ax.set_yscale("log")
     ax.set_xticks(qs)
     ax.set_xlim(21.2, 31.0)
-    ax.set_ylim((2e-4, 8.0) if not e2e else ((3e-3, 10.0) if depth == 10 else (1.2e-2, 10.0)))
+    if not e2e:
+        ax.set_ylim(1.0e-4, 8.0)
+    elif depth == 10:
+        ax.set_ylim(2.5e-3, 10.0)
+    else:
+        ax.set_ylim(1.0e-2, 10.0)
+
     ax.yaxis.set_major_formatter(ticker.FuncFormatter(lambda v, _: f"{v:g}" if v >= 0.001 else f"{v:.4f}"))
     ax.grid(True, which="major", axis="y", color="#E2E8F0", linewidth=0.8, zorder=1)
     ax.grid(True, which="minor", axis="y", color="#F1F5F9", linewidth=0.5, zorder=1)
@@ -90,35 +110,48 @@ for r, c, depth, e2e, title in panels:
     if r == 1:
         ax.set_xlabel("Qubits", fontsize=11, color="#334155")
 
-    a_b, a_f = vals["A100 · bluesv (baseline)"][-1], vals["A100 · flash-bluesv"][-1]
-    b_b, b_f = vals["B200 · bluesv (baseline)"][-1], vals["B200 · flash-bluesv"][-1]
+    a_b  = vals["A100 · bluesv (FP32)"][-1]
+    a_f  = vals["A100 · flash-bluesv (FP32)"][-1]
+    b_b  = vals["B200 · bluesv (FP32)"][-1]
+    b_f  = vals["B200 · flash-bluesv (FP32)"][-1]
+    b_16 = vals["B200 · flash-bluesv (FP16)"][-1]
     txt = (
         f"@ 30 qubits:\n"
-        f"A100 flash-bluesv:  {a_b/a_f:.2f}× vs A100 bluesv\n"
-        f"B200 flash-bluesv:  {b_b/b_f:.2f}× vs B200 bluesv\n"
-        f"B200 flash-bluesv:  {a_b/b_f:.2f}× vs A100 bluesv"
+        f"A100 FP32:  {a_b/a_f:.2f}× vs A100 bluesv\n"
+        f"B200 FP32:  {b_b/b_f:.2f}× vs B200  ({a_b/b_f:.2f}× vs A100)\n"
+        f"B200 FP16:  {b_b/b_16:.2f}× vs B200  ({a_b/b_16:.2f}× vs A100)"
     )
-    ax.text(0.97, 0.05, txt, transform=ax.transAxes, ha="right", va="bottom",
-            fontsize=8.6, color="#0F172A",
-            bbox=dict(boxstyle="round,pad=0.45", facecolor="#F8FAFC", edgecolor="#CBD5E1", linewidth=0.9), zorder=6)
+    ax.text(
+        0.97, 0.04, txt, transform=ax.transAxes, ha="right", va="bottom",
+        fontsize=8.3, color="#0F172A",
+        bbox=dict(boxstyle="round,pad=0.42", facecolor="#F8FAFC", edgecolor="#CBD5E1", linewidth=0.9),
+        zorder=7,
+    )
 
 handles, labels = axes[0, 0].get_legend_handles_labels()
-fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.962),
-           ncol=4, frameon=True, facecolor="white", edgecolor="#E2E8F0", fontsize=9.5, columnspacing=1.2, handlelength=2.4)
-fig.suptitle("flash-bluesv vs. bluesv — Single-GPU Random Brickwork Circuits (U3 + CZ · FP32)",
-             fontsize=12.8, fontweight="bold", color="#0F172A", y=0.992)
-fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.922])
+fig.legend(
+    handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.962),
+    ncol=3, frameon=True, facecolor="white", edgecolor="#E2E8F0",
+    fontsize=9.3, columnspacing=1.4, handlelength=2.4,
+)
+fig.suptitle(
+    "flash-bluesv vs. bluesv — Single-GPU Random Brickwork Circuits (U3 + CZ)",
+    fontsize=12.8, fontweight="bold", color="#0F172A", y=0.992,
+)
+fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.905])
 fig.savefig(os.path.join(OUT_DIR, "fig1_blog_comparison_fp32.png"), dpi=300)
 plt.close(fig)
 
-# Figure 2: FP64 Scaling + Workload Speedup Summary
-fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.4, 5.2), dpi=300, facecolor="white",
+# =========================================================================
+# Figure 2: FP64 Scaling (depth 100) + Workload Speedup Summary
+# =========================================================================
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.6, 5.4), dpi=300, facecolor="white",
                                gridspec_kw={"width_ratios": [1.05, 1.25]})
 fp64_series = [
     ("A100 · bluesv (baseline)", a100_base_64,  C_A100_BASE,  "--", "o", 2.0, "white"),
     ("A100 · flash-bluesv",      a100_flash_64, C_A100_FLASH, "-",  "o", 2.6, C_A100_FLASH),
     ("B200 · bluesv (baseline)", b200_base_64,  C_B200_BASE,  "--", "o", 2.0, "white"),
-    ("B200 · flash-bluesv",      b200_flash_64, C_B200_FLASH, "-",  "o", 2.6, C_B200_FLASH),
+    ("B200 · flash-bluesv",      b200_flash_64, C_B200_FP32,  "-",  "o", 2.6, C_B200_FP32),
 ]
 vals64 = {}
 for label, mp, color, ls, mk, lw, mfc in fp64_series:
@@ -159,6 +192,13 @@ sp_a100_64 = [
     a100_base_64[("qaoa_p5", 28, 0)]["run_s"] / a100_qft_64[("qaoa_p5", 28, 0)]["run_s"],
     a100_base_64[("qv", 28, 0)]["run_s"] / a100_flash_64[("qv", 28, 0)]["run_s"],
 ]
+sp_b200_16 = [
+    0.0,
+    b200_base_32[("randcirc", 30, 100)]["run_s"] / b200_flash_16[("randcirc", 30, 100)]["run_s"],
+    1.9192 / 0.4743,
+    0.0,
+    0.0,
+]
 sp_b200_32 = [
     b200_base_32[("qft", 28, 0)]["run_s"] / 0.0239,
     b200_base_32[("randcirc", 30, 100)]["run_s"] / b200_flash_32[("randcirc", 30, 100)]["run_s"],
@@ -174,18 +214,19 @@ sp_b200_64 = [
     b200_base_64[("qv", 28, 0)]["run_s"] / b200_qaoa_64[("qv", 28, 0)]["run_s"],
 ]
 
-y_pos = np.arange(len(workloads)); h = 0.19
+y_pos = np.arange(len(workloads)); h = 0.155
 for vals_b, off, col, lbl in [
-    (sp_a100_32, -1.5*h, "#3B82F6", "A100 · FP32"),
-    (sp_a100_64, -0.5*h, "#1E3A8A", "A100 · FP64"),
-    (sp_b200_32, +0.5*h, "#F97316", "B200 · FP32"),
-    (sp_b200_64, +1.5*h, "#9A3412", "B200 · FP64"),
+    (sp_a100_32, -2.0*h, "#3B82F6", "A100 · FP32"),
+    (sp_a100_64, -1.0*h, "#1E3A8A", "A100 · FP64"),
+    (sp_b200_16,  0.0*h, "#991B1B", "B200 · FP16 (vs FP32)"),
+    (sp_b200_32, +1.0*h, "#F97316", "B200 · FP32"),
+    (sp_b200_64, +2.0*h, "#9A3412", "B200 · FP64"),
 ]:
     rects = ax2.barh(y_pos + off, vals_b, height=h, color=col, label=lbl, edgecolor="white", linewidth=0.5, zorder=3)
     for rect, v in zip(rects, vals_b):
         if v > 0.01:
             ax2.text(v + 0.14, rect.get_y() + rect.get_height()/2, f"{v:.2f}×",
-                     va="center", ha="left", fontsize=8.0, color="#1E293B", fontweight="bold")
+                     va="center", ha="left", fontsize=7.8, color="#1E293B", fontweight="bold")
 
 ax2.axvline(1.0, color="#64748B", linestyle=":", linewidth=1.2, zorder=2)
 ax2.set_yticks(y_pos); ax2.set_yticklabels(workloads, fontsize=9.8, color="#0F172A"); ax2.invert_yaxis()
@@ -194,9 +235,9 @@ ax2.set_xlabel("Speedup over unmodified bluesv on the same GPU (higher is better
 ax2.set_title("Same-GPU Speedup Across Circuit Families", fontsize=11.5, fontweight="bold", color="#0F172A", loc="left", pad=8)
 ax2.grid(True, axis="x", color="#E2E8F0", linewidth=0.8, zorder=1)
 ax2.spines["top"].set_visible(False); ax2.spines["right"].set_visible(False)
-ax2.legend(loc="lower right", frameon=True, facecolor="white", edgecolor="#E2E8F0", fontsize=8.8)
-ax2.text(0.01, -0.15, "*n=32 requires 32–64 GiB state vector (OOM on A100-40GB; runs on single B200-183GB).",
-         transform=ax2.transAxes, fontsize=8.0, color="#64748B")
+ax2.legend(loc="lower right", frameon=True, facecolor="white", edgecolor="#E2E8F0", fontsize=8.3)
+ax2.text(0.01, -0.15, "*n=32 requires 16–64 GiB (OOM on A100-40GB); B200 FP16 also runs n=34 (64 GiB) in 2.11 s.",
+         transform=ax2.transAxes, fontsize=7.9, color="#64748B")
 
 fig.tight_layout()
 fig.savefig(os.path.join(OUT_DIR, "fig2_fp64_and_workloads.png"), dpi=300)

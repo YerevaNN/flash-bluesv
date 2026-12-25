@@ -1189,3 +1189,374 @@ def get_blackwell_tc_kernel(k_total: int):
             kern.max_dynamic_shared_size_bytes = smem
         _KERN_BW[k_total] = (kern, nt, smem)
     return _KERN_BW[k_total]
+
+
+BLACKWELL_FP16_SRC = r"""
+#include <cuda_fp16.h>
+typedef long long i64;
+typedef unsigned int u32;
+typedef unsigned long long u64;
+
+struct Tc4Op {
+    int tc_off;
+    int q0, q1, q2, q3;
+    int s0, s1, s2, s3;
+};
+struct BitMapV7 {
+    int n_ext;
+    int ext_pos[40];
+    int loc_pos[16];
+    int n_low_contig;
+    int hi_contig_start;
+};
+
+__device__ __forceinline__ int swiz_h2(int idx) { return idx + (idx >> 5); }
+__device__ __forceinline__ u32 smem_u32(const void *ptr) {
+    return static_cast<u32>(__cvta_generic_to_shared(ptr));
+}
+__device__ __forceinline__ int insert_4_zeros(int x, int s0, int s1, int s2, int s3) {
+    int lo;
+    lo = x & ((1 << s0) - 1); x = ((x ^ lo) << 1) | lo;
+    lo = x & ((1 << s1) - 1); x = ((x ^ lo) << 1) | lo;
+    lo = x & ((1 << s2) - 1); x = ((x ^ lo) << 1) | lo;
+    lo = x & ((1 << s3) - 1); x = ((x ^ lo) << 1) | lo;
+    return x;
+}
+__device__ __forceinline__ u64 make_smem_desc_noswizzle(u32 smem_addr, u32 lbo_bytes, u32 sbo_bytes) {
+    u64 d = 0;
+    d |= ((u64)(smem_addr >> 4) & 0x3FFFULL);
+    d |= ((u64)(lbo_bytes >> 4) & 0x3FFFULL) << 16;
+    d |= ((u64)(sbo_bytes >> 4) & 0x3FFFULL) << 32;
+    d |= (1ULL << 46);
+    return d;
+}
+__device__ __forceinline__ u32 make_idesc_f16_f32(int M, int N) {
+    u32 d = 0;
+    d |= (1u << 4);
+    d |= ((u32)(N >> 3) << 17);
+    d |= ((u32)(M >> 4) << 24);
+    return d;
+}
+__device__ __forceinline__ void tc_mma_ts_f16(u32 d_tmem, u32 a_tmem, u64 b_desc, u32 idesc, int en_d) {
+    asm volatile(
+        "{\n"
+        "  .reg .pred p;\n"
+        "  setp.ne.b32 p, %4, 0;\n"
+        "  tcgen05.mma.cta_group::1.kind::f16 [%0], [%1], %2, %3, p;\n"
+        "}\n"
+        :: "r"(d_tmem), "r"(a_tmem), "l"(b_desc), "r"(idesc), "r"(en_d)
+        : "memory"
+    );
+}
+__device__ __forceinline__ void tc_st_x8(u32 tmem_addr, u32 r0, u32 r1, u32 r2, u32 r3, u32 r4, u32 r5, u32 r6, u32 r7) {
+    asm volatile(
+        "tcgen05.st.sync.aligned.32x32b.x8.b32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};\n"
+        :: "r"(tmem_addr), "r"(r0), "r"(r1), "r"(r2), "r"(r3), "r"(r4), "r"(r5), "r"(r6), "r"(r7)
+        : "memory"
+    );
+}
+__device__ __forceinline__ void tc_st_x4(u32 tmem_addr, u32 r0, u32 r1, u32 r2, u32 r3) {
+    asm volatile(
+        "tcgen05.st.sync.aligned.32x32b.x4.b32 [%0], {%1,%2,%3,%4};\n"
+        :: "r"(tmem_addr), "r"(r0), "r"(r1), "r"(r2), "r"(r3)
+        : "memory"
+    );
+}
+__device__ __forceinline__ void mbar_wait_sleep(u32 mbar_addr, int parity) {
+    asm volatile(
+        "{\n"
+        "  .reg .pred P1;\n"
+        "LAB_W%=:\n"
+        "  mbarrier.try_wait.parity.shared::cta.b64 P1, [%0], %1, 10000000;\n"
+        "  @!P1 bra LAB_W%=;\n"
+        "}\n"
+        :: "r"(mbar_addr), "r"(parity) : "memory"
+    );
+}
+
+__device__ __forceinline__ void pack_tmem_4q_fp16(
+    const u32 * __restrict__ smem_sv,
+    u32 a_tmem_row, int base_m, int b0, int b1, int b2, int b3
+) {
+    u32 rr[8], ii[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        int o = ((j & 1) ? b1 : 0) | ((j & 2) ? b2 : 0) | ((j & 4) ? b3 : 0);
+        u32 xa = smem_sv[swiz_h2(base_m | o)];
+        u32 xb = smem_sv[swiz_h2(base_m | o | b0)];
+        rr[j] = __byte_perm(xa, xb, 0x5410);
+        ii[j] = __byte_perm(xa, xb, 0x7632);
+    }
+    tc_st_x8(a_tmem_row + 0, rr[0], rr[1], rr[2], rr[3], rr[4], rr[5], rr[6], rr[7]);
+    tc_st_x8(a_tmem_row + 8, ii[0], ii[1], ii[2], ii[3], ii[4], ii[5], ii[6], ii[7]);
+    asm volatile("tcgen05.wait::st.sync.aligned;\n" ::: "memory");
+}
+
+__device__ __forceinline__ void pack_tmem_4q_fp16_zs(
+    const u32 * __restrict__ smem_sv,
+    u32 a_tmem_row, int base_m, int b0, int b1, int b2, int b3
+) {
+    #pragma unroll
+    for (int hj = 0; hj < 2; ++hj) {
+        int o3 = hj ? b3 : 0;
+        u32 rr[4], ii[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int o = o3 | ((j & 1) ? b1 : 0) | ((j & 2) ? b2 : 0);
+            u32 xa = smem_sv[swiz_h2(base_m | o)];
+            u32 xb = smem_sv[swiz_h2(base_m | o | b0)];
+            rr[j] = __byte_perm(xa, xb, 0x5410);
+            ii[j] = __byte_perm(xa, xb, 0x7632);
+        }
+        tc_st_x4(a_tmem_row + 0 + hj * 4, rr[0], rr[1], rr[2], rr[3]);
+        tc_st_x4(a_tmem_row + 8 + hj * 4, ii[0], ii[1], ii[2], ii[3]);
+    }
+    asm volatile("tcgen05.wait::st.sync.aligned;\n" ::: "memory");
+}
+
+__device__ __forceinline__ void store_tmem_4q_fp16(
+    u32 * __restrict__ smem_sv,
+    u32 d_tmem_row, int base_m, int b0, int b1, int b2, int b3
+) {
+    #pragma unroll
+    for (int half_k = 0; half_k < 2; ++half_k) {
+        float r[8], im[8];
+        int col = half_k * 8;
+        asm volatile(
+            "tcgen05.ld.sync.aligned.32x32b.x8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];\n"
+            : "=f"(r[0]),"=f"(r[1]),"=f"(r[2]),"=f"(r[3]),"=f"(r[4]),"=f"(r[5]),"=f"(r[6]),"=f"(r[7])
+            : "r"(d_tmem_row + col)
+        );
+        asm volatile(
+            "tcgen05.ld.sync.aligned.32x32b.x8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];\n"
+            : "=f"(im[0]),"=f"(im[1]),"=f"(im[2]),"=f"(im[3]),"=f"(im[4]),"=f"(im[5]),"=f"(im[6]),"=f"(im[7])
+            : "r"(d_tmem_row + 16 + col)
+        );
+        asm volatile("tcgen05.wait::ld.sync.aligned;\n");
+        int o3 = half_k ? b3 : 0;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            int o = o3 | ((k & 1) ? b0 : 0) | ((k & 2) ? b1 : 0) | ((k & 4) ? b2 : 0);
+            half2 h = __float22half2_rn(make_float2(r[k], im[k]));
+            smem_sv[swiz_h2(base_m | o)] = *reinterpret_cast<const u32*>(&h);
+        }
+    }
+}
+
+/* Double-buffered 512-TMEM-col FP16 4Q Sub-Cube Megakernel (k=14 or k=15, nt=512, 1 CTA/SM for k=15)
+ * TMEM layout (512 cols total):
+ *   buf 0: A0 = 0..63   (4 WGs x 16), D0 = 64..191  (4 WGs x 32)
+ *   buf 1: A1 = 256..319 (4 WGs x 16), D1 = 320..447 (4 WGs x 32)
+ * Overlaps pack(p+1) with MMA(p), and store(p) with MMA(p+1)!
+ */
+template <int K_TOTAL>
+__global__ void __launch_bounds__(512, 1) subcube_4q_fp16_db512(
+    u32 * __restrict__ sv,
+    const Tc4Op * __restrict__ ops,
+    int n_ops,
+    const half * __restrict__ tc_b_all,
+    BitMapV7 bmap
+) {
+    constexpr int N_ELEM = 1 << K_TOTAL;
+    constexpr int N_GROUPS = N_ELEM >> 4;
+    constexpr int N_PASSES = N_GROUPS >> 9; // 2 for k=14, 4 for k=15
+
+    extern __shared__ __align__(128) char smem_raw[];
+    half *smem_B = reinterpret_cast<half*>(smem_raw);       // 2048 B
+    u32 *smem_sv = reinterpret_cast<u32*>(smem_raw + 2048);
+
+    __shared__ __align__(8) u64 mbar[2];
+    __shared__ u32 tmem_base_smem;
+
+    const int tid = threadIdx.x, wg = tid >> 7, m = tid & 127, wg_warp = m >> 5;
+    const i64 blk = (i64)blockIdx.x;
+
+    i64 base_idx = 0;
+    #pragma unroll 4
+    for (int b = 0; b < bmap.n_ext; ++b) base_idx |= ((blk >> b) & 1LL) << bmap.ext_pos[b];
+
+    const int L = bmap.n_low_contig;
+    const int hi_count = K_TOTAL - L;
+    const int hi_start = bmap.hi_contig_start;
+
+    // 1. Coalesced 128-bit load
+    if (hi_count == 0) {
+        const uint4 *sv_v4 = reinterpret_cast<const uint4*>(sv + base_idx);
+        #pragma unroll 4
+        for (int p = tid; p < (N_ELEM >> 2); p += 512) {
+            uint4 v = sv_v4[p]; int idx = p << 2;
+            smem_sv[swiz_h2(idx+0)] = v.x; smem_sv[swiz_h2(idx+1)] = v.y;
+            smem_sv[swiz_h2(idx+2)] = v.z; smem_sv[swiz_h2(idx+3)] = v.w;
+        }
+    } else if (hi_start >= 0 && L >= 2) {
+        const int q_mask = (1 << (L - 2)) - 1;
+        #pragma unroll 4
+        for (int p = tid; p < (N_ELEM >> 2); p += 512) {
+            int lo4 = (p & q_mask) << 2, hi = p >> (L - 2);
+            i64 g_off = (i64)lo4 | ((i64)hi << hi_start);
+            uint4 v = *reinterpret_cast<const uint4*>(sv + (base_idx | g_off));
+            int idx = p << 2;
+            smem_sv[swiz_h2(idx+0)] = v.x; smem_sv[swiz_h2(idx+1)] = v.y;
+            smem_sv[swiz_h2(idx+2)] = v.z; smem_sv[swiz_h2(idx+3)] = v.w;
+        }
+    } else {
+        const int q_mask = (1 << (L - 2)) - 1;
+        #pragma unroll 4
+        for (int p = tid; p < (N_ELEM >> 2); p += 512) {
+            int lo4 = (p & q_mask) << 2, hi = p >> (L - 2);
+            i64 g_off = lo4;
+            for (int b = 0; b < hi_count; ++b) g_off |= ((i64)((hi >> b) & 1)) << bmap.loc_pos[L + b];
+            uint4 v = *reinterpret_cast<const uint4*>(sv + (base_idx | g_off));
+            int idx = p << 2;
+            smem_sv[swiz_h2(idx+0)] = v.x; smem_sv[swiz_h2(idx+1)] = v.y;
+            smem_sv[swiz_h2(idx+2)] = v.z; smem_sv[swiz_h2(idx+3)] = v.w;
+        }
+    }
+
+    if (tid == 0) {
+        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;\n" :: "r"(smem_u32(&mbar[0])));
+        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;\n" :: "r"(smem_u32(&mbar[1])));
+    }
+    if (tid < 32) asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;\n"
+                               :: "r"(smem_u32(&tmem_base_smem)), "r"(512));
+    __syncthreads();
+
+    const u32 tmem_base = tmem_base_smem;
+    const u32 row_off = (u32)(wg_warp * 32) << 16;
+    const u32 my_a[2] = { tmem_base + row_off + wg * 16,       tmem_base + row_off + 256 + wg * 16 };
+    const u32 my_d[2] = { tmem_base + row_off + 64 + wg * 32,  tmem_base + row_off + 320 + wg * 32 };
+    const u32 b_addr = smem_u32(smem_B);
+    const u32 mbar_addr[2] = { smem_u32(&mbar[0]), smem_u32(&mbar[1]) };
+    const u32 idesc = make_idesc_f16_f32(128, 32);
+    const u64 b_t = make_smem_desc_noswizzle(b_addr + 0,    128, 256);
+    const u64 b_b = make_smem_desc_noswizzle(b_addr + 1024, 128, 256);
+
+    int par[2] = {0, 0};
+
+    for (int oi = 0; oi < n_ops; ++oi) {
+        const Tc4Op op = ops[oi];
+        if (tid < 128) reinterpret_cast<uint4*>(smem_B)[tid] = reinterpret_cast<const uint4*>(tc_b_all + (size_t)op.tc_off)[tid];
+        const int b0 = 1 << op.q0, b1 = 1 << op.q1, b2 = 1 << op.q2, b3 = 1 << op.q3;
+        const int s0 = op.s0, s1 = op.s1, s2 = op.s2, s3 = op.s3;
+
+        // Prologue: pack pass 0 -> A[0], issue MMA 0 -> D[0]
+        int base_cur = insert_4_zeros(tid, s0, s1, s2, s3);
+        pack_tmem_4q_fp16(smem_sv, my_a[0], base_cur, b0, b1, b2, b3);
+        __syncthreads();
+        if (tid == 0) {
+            asm volatile("tcgen05.fence::after_thread_sync;\n" ::: "memory");
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                tc_mma_ts_f16(tmem_base + 64 + w * 32, tmem_base + w * 16 + 0, b_t, idesc, 0);
+                tc_mma_ts_f16(tmem_base + 64 + w * 32, tmem_base + w * 16 + 8, b_b, idesc, 1);
+            }
+            asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.b64 [%0];\n" :: "r"(mbar_addr[0]) : "memory");
+        }
+
+        #pragma unroll
+        for (int p = 0; p < N_PASSES; ++p) {
+            int cur = p & 1;
+            int nxt = cur ^ 1;
+            int base_nxt = 0;
+            if (p + 1 < N_PASSES) {
+                // OVERLAPPED with MMA(p)!
+                base_nxt = insert_4_zeros((p + 1) * 512 + tid, s0, s1, s2, s3);
+                pack_tmem_4q_fp16(smem_sv, my_a[nxt], base_nxt, b0, b1, b2, b3);
+            }
+            mbar_wait_sleep(mbar_addr[cur], par[cur]);
+            par[cur] ^= 1;
+            asm volatile("tcgen05.fence::after_thread_sync;\n" ::: "memory");
+
+            if (p + 1 < N_PASSES) {
+                __syncthreads();
+                if (tid == 0) {
+                    asm volatile("tcgen05.fence::after_thread_sync;\n" ::: "memory");
+                    u32 a_off = nxt ? 256 : 0;
+                    u32 d_off = nxt ? 320 : 64;
+                    #pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+                        tc_mma_ts_f16(tmem_base + d_off + w * 32, tmem_base + a_off + w * 16 + 0, b_t, idesc, 0);
+                        tc_mma_ts_f16(tmem_base + d_off + w * 32, tmem_base + a_off + w * 16 + 8, b_b, idesc, 1);
+                    }
+                    asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.b64 [%0];\n" :: "r"(mbar_addr[nxt]) : "memory");
+                }
+            }
+            // OVERLAPPED with MMA(p+1)!
+            store_tmem_4q_fp16(smem_sv, my_d[cur], base_cur, b0, b1, b2, b3);
+            base_cur = base_nxt;
+            if (p + 1 < N_PASSES) __syncthreads();
+        }
+        __syncthreads();
+    }
+
+    // 3. Coalesced 128-bit store
+    if (hi_count == 0) {
+        uint4 *sv_out = reinterpret_cast<uint4*>(sv + base_idx);
+        #pragma unroll 4
+        for (int p = tid; p < (N_ELEM >> 2); p += 512) {
+            int idx = p << 2;
+            sv_out[p] = make_uint4(smem_sv[swiz_h2(idx+0)], smem_sv[swiz_h2(idx+1)],
+                                   smem_sv[swiz_h2(idx+2)], smem_sv[swiz_h2(idx+3)]);
+        }
+    } else if (hi_start >= 0 && L >= 2) {
+        const int q_mask = (1 << (L - 2)) - 1;
+        #pragma unroll 4
+        for (int p = tid; p < (N_ELEM >> 2); p += 512) {
+            int lo4 = (p & q_mask) << 2, hi = p >> (L - 2);
+            i64 g_off = (i64)lo4 | ((i64)hi << hi_start);
+            int idx = p << 2;
+            *reinterpret_cast<uint4*>(sv + (base_idx | g_off)) = make_uint4(
+                smem_sv[swiz_h2(idx+0)], smem_sv[swiz_h2(idx+1)],
+                smem_sv[swiz_h2(idx+2)], smem_sv[swiz_h2(idx+3)]);
+        }
+    } else {
+        const int q_mask = (1 << (L - 2)) - 1;
+        #pragma unroll 4
+        for (int p = tid; p < (N_ELEM >> 2); p += 512) {
+            int lo4 = (p & q_mask) << 2, hi = p >> (L - 2);
+            i64 g_off = lo4;
+            for (int b = 0; b < hi_count; ++b) g_off |= ((i64)((hi >> b) & 1)) << bmap.loc_pos[L + b];
+            int idx = p << 2;
+            *reinterpret_cast<uint4*>(sv + (base_idx | g_off)) = make_uint4(
+                smem_sv[swiz_h2(idx+0)], smem_sv[swiz_h2(idx+1)],
+                smem_sv[swiz_h2(idx+2)], smem_sv[swiz_h2(idx+3)]);
+        }
+    }
+
+    __syncthreads();
+    if (tid < 32) asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;\n" :: "r"(tmem_base), "r"(512));
+}
+"""
+
+_MOD_BW_FP16 = None
+_KERN_BW_FP16 = {}
+
+
+def smem_bytes_bw_fp16(k_total: int) -> int:
+    n = 1 << k_total
+    return 2048 + (n + (n >> 5)) * 4
+
+
+def get_blackwell_fp16_kernel(k_total: int):
+    """Lazily compile and return Blackwell sm_100a pure-FP16 double-buffered TMEM 4Q kernel."""
+    global _MOD_BW_FP16
+    if _MOD_BW_FP16 is None:
+        names = [
+            "subcube_4q_fp16_db512<13>",
+            "subcube_4q_fp16_db512<14>",
+            "subcube_4q_fp16_db512<15>",
+        ]
+        _MOD_BW_FP16 = cp.RawModule(
+            code=BLACKWELL_FP16_SRC,
+            options=("--std=c++14", "--gpu-architecture=compute_100a"),
+            name_expressions=names,
+        )
+    if k_total not in _KERN_BW_FP16:
+        if k_total not in (13, 14, 15):
+            raise ValueError(f"Unsupported k_total={k_total} for Blackwell FP16 mode (expected 13, 14, or 15)")
+        kern = _MOD_BW_FP16.get_function(f"subcube_4q_fp16_db512<{k_total}>")
+        smem = smem_bytes_bw_fp16(k_total)
+        if smem + 4096 > 49152:
+            kern.max_dynamic_shared_size_bytes = smem
+        _KERN_BW_FP16[k_total] = (kern, 512, smem)
+    return _KERN_BW_FP16[k_total]
