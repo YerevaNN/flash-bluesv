@@ -19,6 +19,12 @@ TC4_OP_DTYPE = np.dtype([
     ("s0", np.int32), ("s1", np.int32), ("s2", np.int32), ("s3", np.int32),
 ])
 
+TC6_OP_DTYPE = np.dtype([
+    ("tc_off", np.int32),
+    ("q0", np.int32), ("q1", np.int32), ("q2", np.int32), ("q3", np.int32), ("q4", np.int32), ("q5", np.int32),
+    ("s0", np.int32), ("s1", np.int32), ("s2", np.int32), ("s3", np.int32), ("s4", np.int32), ("s5", np.int32),
+])
+
 OP_DESC_DTYPE = np.dtype([
     ("opcode", np.int32),
     ("param_off", np.int32),
@@ -360,6 +366,21 @@ def embed_to_4q(nd: GateNode, loc_map: dict, k_total: int) -> Tuple[np.ndarray, 
     return mat, tuple(lt)
 
 
+def embed_to_6q(nd: GateNode, loc_map: dict, k_total: int) -> Tuple[np.ndarray, Tuple[int, int, int, int, int, int]]:
+    """Pad an uncontrolled <=5Q local gate to 6Q by tensoring with I on unused local qubits."""
+    lt = [loc_map[q] for q in nd.targets]
+    mat = nd.matrix
+    used = set(lt)
+    for q in range(k_total):
+        if len(lt) == 6:
+            break
+        if q not in used:
+            mat = np.kron(np.eye(2, dtype=np.complex128), mat)
+            lt.append(q)
+            used.add(q)
+    return mat, tuple(lt)
+
+
 # ---------------------------------------------------------------------------
 # Tensor Core Matrix Packers (Ampere mma.sync & Blackwell tcgen05.mma)
 # ---------------------------------------------------------------------------
@@ -438,4 +459,22 @@ def pack_u16_fp16(U16: np.ndarray) -> np.ndarray:
     out = np.empty((2, 512), dtype=np.float16)
     out[0, _CORE_DST] = np.vstack([Ur0, Ui0]).reshape(-1)
     out[1, _CORE_DST] = np.vstack([-Ui0, Ur0]).reshape(-1)
+    return out.reshape(-1)
+
+
+_N128_IDX = np.arange(128)[:, None]
+_K16_IDX = np.arange(16)[None, :]
+_CORE128_DST = (((_N128_IDX >> 3) * 2 + (_K16_IDX >> 3)) * 64 + (_N128_IDX & 7) * 8 + (_K16_IDX & 7)).reshape(-1)
+
+
+def pack_u64_fp16(U64: np.ndarray) -> np.ndarray:
+    """Pack 64x64 complex128 unitary U64 into 8 core-matrix [128, 16] FP16 blocks (16384 halves = 32768 B)
+    for Blackwell pure-FP16 6Q tcgen05.mma (m128n128k16) TS mode.
+    """
+    Ur = U64.real.astype(np.float16)
+    Ui = U64.imag.astype(np.float16)
+    out = np.empty((8, 2048), dtype=np.float16)
+    for c in range(4):
+        out[c,     _CORE128_DST] = np.vstack([Ur[:, c * 16:(c + 1) * 16], Ui[:, c * 16:(c + 1) * 16]]).reshape(-1)
+        out[4 + c, _CORE128_DST] = np.vstack([-Ui[:, c * 16:(c + 1) * 16], Ur[:, c * 16:(c + 1) * 16]]).reshape(-1)
     return out.reshape(-1)

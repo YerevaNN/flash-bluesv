@@ -24,19 +24,23 @@ from flash_bluesv.partitioner import (
     DIAG_OP_DTYPE,
     OP_DESC_DTYPE,
     TC4_OP_DTYPE,
+    TC6_OP_DTYPE,
     GateNode,
     embed_to_4q,
+    embed_to_6q,
     is_diagonal_dominated,
     is_zz_like,
     pack_u16_fp16,
     pack_u16_gauss,
     pack_u16_tcgen05,
+    pack_u64_fp16,
     partition_subcubes,
     partition_subcubes_dense,
     split_controls,
 )
 from flash_bluesv.kernels import (
     get_amp_kernel,
+    get_blackwell_fp16_6q_kernel,
     get_blackwell_fp16_kernel,
     get_blackwell_tc_kernel,
     smem_bytes_amp,
@@ -419,8 +423,10 @@ class FlashCirqRunner:
     def compile(self, circuit):
         raw_ops, self.measured = lower_circuit(circuit, self.nqubits, np.dtype(np.complex128), fusion_max_qubits=0)
         if self.precision == "half":
-            ops_4q = bluesv_fuse(raw_ops, self.nqubits, max_qubits=4, dtype=np.dtype(np.complex128))
-            raw_stages = partition_subcubes_dense(ops_4q, self.nqubits, self.k_total, self.n_low_contig)
+            use_6q = self.nqubits <= 34 and self.k_total >= 13
+            max_q = 6 if use_6q else 4
+            ops_fq = bluesv_fuse(raw_ops, self.nqubits, max_qubits=max_q, dtype=np.dtype(np.complex128))
+            raw_stages = partition_subcubes_dense(ops_fq, self.nqubits, self.k_total, self.n_low_contig)
             self.stages = []
             for loc_q, g_nodes in raw_stages:
                 k = len(loc_q)
@@ -444,22 +450,44 @@ class FlashCirqRunner:
                 bmap["hi_contig_start"][0] = hi_start
 
                 op_list, b_chunks, b_off = [], [], 0
-                for nd in g_nodes:
-                    if len(nd.targets) == 4:
-                        mat16 = nd.matrix
-                        lt = tuple(loc_map[q] for q in nd.targets)
-                    else:
-                        mat16, lt = embed_to_4q(nd, loc_map, k)
-                    st = sorted(lt)
-                    b_chunks.append(pack_u16_fp16(mat16))
-                    op_list.append((b_off, lt[0], lt[1], lt[2], lt[3], st[0], st[1], st[2], st[3]))
-                    b_off += 1024
-                _, nt_fp16, smem_fp16 = get_blackwell_fp16_kernel(k)
+                if use_6q:
+                    for nd in g_nodes:
+                        if len(nd.targets) == 6:
+                            mat64 = nd.matrix
+                            lt = tuple(loc_map[q] for q in nd.targets)
+                        else:
+                            mat64, lt = embed_to_6q(nd, loc_map, k)
+                        st = sorted(lt)
+                        b_chunks.append(pack_u64_fp16(mat64))
+                        op_list.append((
+                            b_off,
+                            lt[0], lt[1], lt[2], lt[3], lt[4], lt[5],
+                            st[0], st[1], st[2], st[3], st[4], st[5],
+                        ))
+                        b_off += 16384
+                    _, nt_fp16, smem_fp16 = get_blackwell_fp16_6q_kernel(k)
+                    stage_kind = "tc6q_bw_fp16"
+                    ops_dtype = TC6_OP_DTYPE
+                else:
+                    for nd in g_nodes:
+                        if len(nd.targets) == 4:
+                            mat16 = nd.matrix
+                            lt = tuple(loc_map[q] for q in nd.targets)
+                        else:
+                            mat16, lt = embed_to_4q(nd, loc_map, k)
+                        st = sorted(lt)
+                        b_chunks.append(pack_u16_fp16(mat16))
+                        op_list.append((b_off, lt[0], lt[1], lt[2], lt[3], st[0], st[1], st[2], st[3]))
+                        b_off += 1024
+                    _, nt_fp16, smem_fp16 = get_blackwell_fp16_kernel(k)
+                    stage_kind = "tc4q_bw_fp16"
+                    ops_dtype = TC4_OP_DTYPE
+
                 self.stages.append(CompiledStage(
-                    kind="tc4q_bw_fp16",
+                    kind=stage_kind,
                     k_total=k,
                     n_ops=len(op_list),
-                    ops_dev=cp.asarray(np.array(op_list, dtype=TC4_OP_DTYPE)),
+                    ops_dev=cp.asarray(np.array(op_list, dtype=ops_dtype)),
                     params_dev=cp.zeros(1, dtype=np.float16),
                     tc_u_dev=cp.asarray(np.concatenate(b_chunks)),
                     diag_dev=cp.zeros(1, dtype=DIAG_OP_DTYPE),
@@ -507,7 +535,10 @@ class FlashCirqRunner:
                 h2[:, 1] = (arr.imag * self.scale).astype(np.float16)
                 self.sv[:] = cp.asarray(h2.view(np.uint32).reshape(-1))
             for st in self.stages:
-                kern, nt, smem = get_blackwell_fp16_kernel(st.k_total)
+                if st.kind == "tc6q_bw_fp16":
+                    kern, nt, smem = get_blackwell_fp16_6q_kernel(st.k_total)
+                else:
+                    kern, nt, smem = get_blackwell_fp16_kernel(st.k_total)
                 kern(
                     (st.grid,),
                     (nt,),

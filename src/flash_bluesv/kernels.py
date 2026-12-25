@@ -1526,10 +1526,238 @@ __global__ void __launch_bounds__(512, 1) subcube_4q_fp16_db512(
     __syncthreads();
     if (tid < 32) asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;\n" :: "r"(tmem_base), "r"(512));
 }
+
+struct Tc6Op {
+    int tc_off;
+    int q0, q1, q2, q3, q4, q5;
+    int s0, s1, s2, s3, s4, s5;
+};
+
+__device__ __forceinline__ int insert_6_zeros(int x, int s0, int s1, int s2, int s3, int s4, int s5) {
+    int lo;
+    lo = x & ((1 << s0) - 1); x = ((x ^ lo) << 1) | lo;
+    lo = x & ((1 << s1) - 1); x = ((x ^ lo) << 1) | lo;
+    lo = x & ((1 << s2) - 1); x = ((x ^ lo) << 1) | lo;
+    lo = x & ((1 << s3) - 1); x = ((x ^ lo) << 1) | lo;
+    lo = x & ((1 << s4) - 1); x = ((x ^ lo) << 1) | lo;
+    lo = x & ((1 << s5) - 1); x = ((x ^ lo) << 1) | lo;
+    return x;
+}
+
+__device__ __forceinline__ void tc_st_x8_fp16(u32 tmem_addr, u32 r0, u32 r1, u32 r2, u32 r3, u32 r4, u32 r5, u32 r6, u32 r7) {
+    asm volatile(
+        "tcgen05.st.sync.aligned.32x32b.x8.b32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};\n"
+        :: "r"(tmem_addr), "r"(r0), "r"(r1), "r"(r2), "r"(r3), "r"(r4), "r"(r5), "r"(r6), "r"(r7)
+        : "memory"
+    );
+}
+
+/* Blackwell 6Q Pure-FP16 (64x64, m128n128k16) TS-mode, nt=512, 512 TMEM cols double-buffered!
+ * 812 TFLOP/s on B200, 0 B spill, smem = 32768 + (N_ELEM + N_ELEM/32) * 4 B.
+ */
+template <int K_TOTAL>
+__global__ void __launch_bounds__(512, 1) subcube_6q_fp16_db512(
+    u32 * __restrict__ sv,
+    const Tc6Op * __restrict__ ops,
+    int n_ops,
+    const half * __restrict__ tc_b_all,
+    BitMapV7 bmap
+) {
+    constexpr int N_ELEM = 1 << K_TOTAL;
+    constexpr int N_PASSES = N_ELEM >> 13; // 128 groups * 64 amps = 8192 amps per pass
+
+    extern __shared__ __align__(128) char smem_raw[];
+    half *smem_B = reinterpret_cast<half*>(smem_raw);       // 32768 B (2048 uint4s -> 4 uint4s/thread)
+    u32 *smem_sv = reinterpret_cast<u32*>(smem_raw + 32768);
+    __shared__ __align__(8) u64 mbar[2];
+    __shared__ u32 tmem_base_smem;
+
+    const int tid = threadIdx.x, wg = tid >> 7, m = tid & 127, wg_warp = m >> 5;
+    const i64 blk = (i64)blockIdx.x;
+    i64 base_idx = 0;
+    #pragma unroll 4
+    for (int b = 0; b < bmap.n_ext; ++b) base_idx |= ((blk >> b) & 1LL) << bmap.ext_pos[b];
+
+    const int L = bmap.n_low_contig, hi_count = K_TOTAL - L, hi_start = bmap.hi_contig_start;
+
+    if (hi_count == 0) {
+        const uint4 *sv_v4 = reinterpret_cast<const uint4*>(sv + base_idx);
+        #pragma unroll 4
+        for (int p = tid; p < (N_ELEM >> 2); p += 512) {
+            uint4 v = sv_v4[p]; int idx = p << 2;
+            smem_sv[swiz_h2(idx+0)] = v.x; smem_sv[swiz_h2(idx+1)] = v.y;
+            smem_sv[swiz_h2(idx+2)] = v.z; smem_sv[swiz_h2(idx+3)] = v.w;
+        }
+    } else if (hi_start >= 0 && L >= 2) {
+        const int q_mask = (1 << (L - 2)) - 1;
+        #pragma unroll 4
+        for (int p = tid; p < (N_ELEM >> 2); p += 512) {
+            int lo4 = (p & q_mask) << 2, hi = p >> (L - 2);
+            i64 g_off = (i64)lo4 | ((i64)hi << hi_start);
+            uint4 v = *reinterpret_cast<const uint4*>(sv + (base_idx | g_off));
+            int idx = p << 2;
+            smem_sv[swiz_h2(idx+0)] = v.x; smem_sv[swiz_h2(idx+1)] = v.y;
+            smem_sv[swiz_h2(idx+2)] = v.z; smem_sv[swiz_h2(idx+3)] = v.w;
+        }
+    } else if (L >= 2) {
+        const int q_mask = (1 << (L - 2)) - 1;
+        #pragma unroll 4
+        for (int p = tid; p < (N_ELEM >> 2); p += 512) {
+            int lo4 = (p & q_mask) << 2, hi = p >> (L - 2);
+            i64 g_off = lo4;
+            for (int b = 0; b < hi_count; ++b) g_off |= ((i64)((hi >> b) & 1)) << bmap.loc_pos[L + b];
+            uint4 v = *reinterpret_cast<const uint4*>(sv + (base_idx | g_off));
+            int idx = p << 2;
+            smem_sv[swiz_h2(idx+0)] = v.x; smem_sv[swiz_h2(idx+1)] = v.y;
+            smem_sv[swiz_h2(idx+2)] = v.z; smem_sv[swiz_h2(idx+3)] = v.w;
+        }
+    } else {
+        #pragma unroll 4
+        for (int idx = tid; idx < N_ELEM; idx += 512) {
+            int lo = idx & ((1 << L) - 1), hi = idx >> L;
+            i64 g_off = lo;
+            for (int b = 0; b < hi_count; ++b) g_off |= ((i64)((hi >> b) & 1)) << bmap.loc_pos[L + b];
+            smem_sv[swiz_h2(idx)] = sv[base_idx | g_off];
+        }
+    }
+
+    if (tid == 0) {
+        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;\n" :: "r"(smem_u32(&mbar[0])));
+        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;\n" :: "r"(smem_u32(&mbar[1])));
+    }
+    if (tid < 32) asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;\n"
+                               :: "r"(smem_u32(&tmem_base_smem)), "r"(512));
+    __syncthreads();
+
+    const u32 tmem_base = tmem_base_smem, row_off = (u32)(wg_warp * 32) << 16;
+    const u32 my_a[2] = { tmem_base + row_off + wg * 8,       tmem_base + row_off + 256 + wg * 8 };
+    const u32 my_d[2] = { tmem_base + row_off + 64 + wg * 16, tmem_base + row_off + 320 + wg * 16 };
+    const u32 b_addr = smem_u32(smem_B), mbar_addr[2] = { smem_u32(&mbar[0]), smem_u32(&mbar[1]) };
+    const u32 idesc = make_idesc_f16_f32(128, 128);
+    int par[2] = {0, 0};
+
+    for (int oi = 0; oi < n_ops; ++oi) {
+        const Tc6Op op = ops[oi];
+        const uint4 *B_src = reinterpret_cast<const uint4*>(tc_b_all + (size_t)op.tc_off);
+        uint4 *B_dst = reinterpret_cast<uint4*>(smem_B);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) B_dst[tid + i * 512] = B_src[tid + i * 512];
+
+        const int b0 = 1 << op.q0, b1 = 1 << op.q1, b2 = 1 << op.q2;
+        const int b3 = 1 << op.q3, b4 = 1 << op.q4, b5 = 1 << op.q5;
+        const int o45 = ((wg & 1) ? b4 : 0) | ((wg & 2) ? b5 : 0);
+
+        auto do_pack = [&](u32 a_row, int base_m) {
+            u32 rr[8], ii[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                int o = ((j & 1) ? b1 : 0) | ((j & 2) ? b2 : 0) | ((j & 4) ? b3 : 0);
+                u32 xa = smem_sv[swiz_h2(base_m | o)];
+                u32 xb = smem_sv[swiz_h2(base_m | o | b0)];
+                rr[j] = __byte_perm(xa, xb, 0x5410);
+                ii[j] = __byte_perm(xa, xb, 0x7632);
+            }
+            tc_st_x8_fp16(a_row + 0,  rr[0], rr[1], rr[2], rr[3], rr[4], rr[5], rr[6], rr[7]);
+            tc_st_x8_fp16(a_row + 32, ii[0], ii[1], ii[2], ii[3], ii[4], ii[5], ii[6], ii[7]);
+            asm volatile("tcgen05.wait::st.sync.aligned;\n" ::: "memory");
+        };
+        auto do_store = [&](u32 d_row, int base_m) {
+            #pragma unroll
+            for (int hk = 0; hk < 2; ++hk) {
+                float r[8], im[8];
+                asm volatile("tcgen05.ld.sync.aligned.32x32b.x8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];\n"
+                    : "=f"(r[0]),"=f"(r[1]),"=f"(r[2]),"=f"(r[3]),"=f"(r[4]),"=f"(r[5]),"=f"(r[6]),"=f"(r[7]) : "r"(d_row + hk*8));
+                asm volatile("tcgen05.ld.sync.aligned.32x32b.x8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];\n"
+                    : "=f"(im[0]),"=f"(im[1]),"=f"(im[2]),"=f"(im[3]),"=f"(im[4]),"=f"(im[5]),"=f"(im[6]),"=f"(im[7]) : "r"(d_row + 64 + hk*8));
+                asm volatile("tcgen05.wait::ld.sync.aligned;\n");
+                int o3 = hk ? b3 : 0;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    int o = o3 | ((k & 1) ? b0 : 0) | ((k & 2) ? b1 : 0) | ((k & 4) ? b2 : 0);
+                    half2 hv = __float22half2_rn(make_float2(r[k], im[k]));
+                    smem_sv[swiz_h2(base_m | o)] = *reinterpret_cast<const u32*>(&hv);
+                }
+            }
+        };
+        auto do_issue = [&](int buf) {
+            asm volatile("tcgen05.fence::after_thread_sync;\n" ::: "memory");
+            u32 aa = tmem_base + (buf ? 256 : 0), dd = tmem_base + (buf ? 320 : 64);
+            #pragma unroll
+            for (int ks = 0; ks < 8; ++ks)
+                tc_mma_ts_f16(dd, aa + ks * 8, make_smem_desc_noswizzle(b_addr + ks * 4096, 128, 256), idesc, ks > 0);
+            asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.b64 [%0];\n" :: "r"(mbar_addr[buf]) : "memory");
+        };
+
+        int base_cur = insert_6_zeros(m, op.s0, op.s1, op.s2, op.s3, op.s4, op.s5) | o45;
+        do_pack(my_a[0], base_cur);
+        __syncthreads();
+        if (tid == 0) do_issue(0);
+
+        #pragma unroll
+        for (int p = 0; p < N_PASSES; ++p) {
+            int cur = p & 1, nxt = cur ^ 1, base_nxt = 0;
+            if (p + 1 < N_PASSES) {
+                base_nxt = insert_6_zeros((p + 1) * 128 + m, op.s0, op.s1, op.s2, op.s3, op.s4, op.s5) | o45;
+                do_pack(my_a[nxt], base_nxt);
+            }
+            mbar_wait_sleep(mbar_addr[cur], par[cur]); par[cur] ^= 1;
+            asm volatile("tcgen05.fence::after_thread_sync;\n" ::: "memory");
+            if (p + 1 < N_PASSES) { __syncthreads(); if (tid == 0) do_issue(nxt); }
+            do_store(my_d[cur], base_cur);
+            base_cur = base_nxt;
+            if (p + 1 < N_PASSES) __syncthreads();
+        }
+        __syncthreads();
+    }
+
+    if (hi_count == 0) {
+        uint4 *sv_out = reinterpret_cast<uint4*>(sv + base_idx);
+        #pragma unroll 4
+        for (int p = tid; p < (N_ELEM >> 2); p += 512) {
+            int idx = p << 2;
+            sv_out[p] = make_uint4(smem_sv[swiz_h2(idx+0)], smem_sv[swiz_h2(idx+1)],
+                                   smem_sv[swiz_h2(idx+2)], smem_sv[swiz_h2(idx+3)]);
+        }
+    } else if (hi_start >= 0 && L >= 2) {
+        const int q_mask = (1 << (L - 2)) - 1;
+        #pragma unroll 4
+        for (int p = tid; p < (N_ELEM >> 2); p += 512) {
+            int lo4 = (p & q_mask) << 2, hi = p >> (L - 2);
+            i64 g_off = (i64)lo4 | ((i64)hi << hi_start);
+            int idx = p << 2;
+            *reinterpret_cast<uint4*>(sv + (base_idx | g_off)) = make_uint4(
+                smem_sv[swiz_h2(idx+0)], smem_sv[swiz_h2(idx+1)],
+                smem_sv[swiz_h2(idx+2)], smem_sv[swiz_h2(idx+3)]);
+        }
+    } else if (L >= 2) {
+        const int q_mask = (1 << (L - 2)) - 1;
+        #pragma unroll 4
+        for (int p = tid; p < (N_ELEM >> 2); p += 512) {
+            int lo4 = (p & q_mask) << 2, hi = p >> (L - 2);
+            i64 g_off = lo4;
+            for (int b = 0; b < hi_count; ++b) g_off |= ((i64)((hi >> b) & 1)) << bmap.loc_pos[L + b];
+            int idx = p << 2;
+            *reinterpret_cast<uint4*>(sv + (base_idx | g_off)) = make_uint4(
+                smem_sv[swiz_h2(idx+0)], smem_sv[swiz_h2(idx+1)],
+                smem_sv[swiz_h2(idx+2)], smem_sv[swiz_h2(idx+3)]);
+        }
+    } else {
+        #pragma unroll 4
+        for (int idx = tid; idx < N_ELEM; idx += 512) {
+            int lo = idx & ((1 << L) - 1), hi = idx >> L;
+            i64 g_off = lo;
+            for (int b = 0; b < hi_count; ++b) g_off |= ((i64)((hi >> b) & 1)) << bmap.loc_pos[L + b];
+            sv[base_idx | g_off] = smem_sv[swiz_h2(idx)];
+        }
+    }
+    __syncthreads();
+    if (tid < 32) asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;\n" :: "r"(tmem_base), "r"(512));
+}
 """
 
 _MOD_BW_FP16 = None
 _KERN_BW_FP16 = {}
+_KERN_BW_FP16_6Q = {}
 
 
 def smem_bytes_bw_fp16(k_total: int) -> int:
@@ -1537,20 +1765,32 @@ def smem_bytes_bw_fp16(k_total: int) -> int:
     return 2048 + (n + (n >> 5)) * 4
 
 
-def get_blackwell_fp16_kernel(k_total: int):
-    """Lazily compile and return Blackwell sm_100a pure-FP16 double-buffered TMEM 4Q kernel."""
+def smem_bytes_bw_fp16_6q(k_total: int) -> int:
+    n = 1 << k_total
+    return 32768 + (n + (n >> 5)) * 4
+
+
+def _ensure_bw_fp16_module():
     global _MOD_BW_FP16
     if _MOD_BW_FP16 is None:
         names = [
             "subcube_4q_fp16_db512<13>",
             "subcube_4q_fp16_db512<14>",
             "subcube_4q_fp16_db512<15>",
+            "subcube_6q_fp16_db512<13>",
+            "subcube_6q_fp16_db512<14>",
+            "subcube_6q_fp16_db512<15>",
         ]
         _MOD_BW_FP16 = cp.RawModule(
             code=BLACKWELL_FP16_SRC,
             options=("--std=c++14", "--gpu-architecture=compute_100a"),
             name_expressions=names,
         )
+
+
+def get_blackwell_fp16_kernel(k_total: int):
+    """Lazily compile and return Blackwell sm_100a pure-FP16 double-buffered TMEM 4Q kernel."""
+    _ensure_bw_fp16_module()
     if k_total not in _KERN_BW_FP16:
         if k_total not in (13, 14, 15):
             raise ValueError(f"Unsupported k_total={k_total} for Blackwell FP16 mode (expected 13, 14, or 15)")
@@ -1560,3 +1800,17 @@ def get_blackwell_fp16_kernel(k_total: int):
             kern.max_dynamic_shared_size_bytes = smem
         _KERN_BW_FP16[k_total] = (kern, 512, smem)
     return _KERN_BW_FP16[k_total]
+
+
+def get_blackwell_fp16_6q_kernel(k_total: int):
+    """Lazily compile and return Blackwell sm_100a pure-FP16 double-buffered TMEM 6Q kernel (m128n128k16)."""
+    _ensure_bw_fp16_module()
+    if k_total not in _KERN_BW_FP16_6Q:
+        if k_total not in (13, 14, 15):
+            raise ValueError(f"Unsupported k_total={k_total} for Blackwell 6Q FP16 mode (expected 13, 14, or 15)")
+        kern = _MOD_BW_FP16.get_function(f"subcube_6q_fp16_db512<{k_total}>")
+        smem = smem_bytes_bw_fp16_6q(k_total)
+        if smem + 4096 > 49152:
+            kern.max_dynamic_shared_size_bytes = smem
+        _KERN_BW_FP16_6Q[k_total] = (kern, 512, smem)
+    return _KERN_BW_FP16_6Q[k_total]

@@ -7,7 +7,7 @@ Just as FlashAttention keeps attention tiles resident in SRAM to eliminate HBM r
 It supports three precision modes:
 - **`precision="double"` (FP64):** IEEE-754 exact `complex128` via FP64 Tensor Cores (DMMA).
 - **`precision="single"` (FP32):** Machine-precision `complex64` via exact 2-slice Ozaki FP16→FP32 Tensor Cores.
-- **`precision="half"` (FP16, B200):** Ultrafast scaled `half2` (`4 B/amp`, **4.20×** over B200 `bluesv` / **13.5×** over A100 `bluesv`, up to **35 qubits / 34.4B amplitudes** on a single B200) with **99.997%+ state fidelity** on 100-depth random circuits.
+- **`precision="half"` (FP16, B200):** Ultrafast scaled `half2` (`4 B/amp`, **4.50×–4.80×** over B200 `bluesv` / **14.5×–15.2×** over A100 `bluesv`, up to **35 qubits / 34.4B amplitudes** on a single B200) via 6-qubit (`m128n128k16`, **812 TFLOP/s**) Blackwell Tensor Core megakernels with **99.998%+ state fidelity** on 100-depth random circuits.
 
 > Built as a drop-in companion accelerator on top of unmodified [`BlueQubitDev/bluesv`](https://github.com/BlueQubitDev/bluesv) (reusing `bluesv.lower` and `bluesv.fusion`, verified directly against `bluesv.cirqsim.CirqRunner`). See BlueQubit's original post: [*Introducing bluesv*](https://www.bluequbit.io/blog/bluesv-state-vector-simulator).
 
@@ -29,11 +29,11 @@ All numbers are single-GPU (`1× NVIDIA A100-SXM4-40GB` or `1× NVIDIA B200-183G
 
 | Workload | Precision | A100 `bluesv` | A100 `flash-bluesv` | **A100 Speedup** | B200 `bluesv` | B200 `flash-bluesv` | **B200 Speedup** | **B200 vs A100 `bluesv`** |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`randcirc n=28, d=100`** | FP16 *(vs FP32)* | `1.0450 s` | — | — | `0.3302 s` | **`0.0769 s`** | **4.29×** | **13.59×** |
-| **`randcirc n=30, d=100`** | FP16 *(vs FP32)* | `4.5470 s` | — | — | `1.4166 s` | **`0.3376 s`** | **4.20×** | **13.47×** |
-| **`randcirc n=32, d=30`** *(16 GiB)* | FP16 *(vs FP32)* | *OOM* | — | — | `1.9192 s` | **`0.4743 s`** | **4.05×** | — |
-| **`randcirc n=34, d=30`** *(64 GiB, 17.2B amps)* | FP16 *(vs FP32)* | *OOM* | — | — | `7.8764 s` | **`2.0973 s`** | **3.76×** | — |
-| **`randcirc n=35, d=30`** *(128 GiB, 34.4B amps)* | FP16 | *OOM* | — | — | *OOM (256 GiB)* | **`4.8607 s`** | — | — |
+| **`randcirc n=28, d=100`** | FP16 *(vs FP32)* | `1.0450 s` | — | — | `0.3302 s` | **`0.0688 s`** | **4.80×** | **15.19×** |
+| **`randcirc n=30, d=100`** | FP16 *(vs FP32)* | `4.5470 s` | — | — | `1.4166 s` | **`0.3147 s`** | **4.50×** | **14.45×** |
+| **`randcirc n=32, d=30`** *(16 GiB)* | FP16 *(vs FP32)* | *OOM* | — | — | `1.8459 s` | **`0.4654 s`** | **3.97×** | — |
+| **`randcirc n=34, d=30`** *(64 GiB, 17.2B amps)* | FP16 *(vs FP32)* | *OOM* | — | — | `7.8764 s` | **`1.8612 s`** | **4.23×** | — |
+| **`randcirc n=35, d=30`** *(128 GiB, 34.4B amps)* | FP16 | *OOM* | — | — | *OOM (256 GiB)* | **`4.8291 s`** | — | — |
 | **`randcirc n=28, d=100`** | FP32 | `1.0450 s` | `0.4408 s` | **2.37×** | `0.3302 s` | **`0.1640 s`** | **2.01×** | **6.37×** |
 | **`randcirc n=30, d=100`** | FP32 | `4.5470 s` | `1.9038 s` | **2.39×** | `1.4166 s` | **`0.7170 s`** | **1.98×** | **6.34×** |
 | **`randcirc n=32, d=30`** *(32 GiB)* | FP32 | *OOM* | *OOM* | — | `1.9192 s` | **`1.0651 s`** | **1.80×** | — |
@@ -50,11 +50,11 @@ All numbers are single-GPU (`1× NVIDIA A100-SXM4-40GB` or `1× NVIDIA B200-183G
 
 | Qubits ($n$) | Amplitudes | FP16 Size | FP32 Size | B200 `bluesv` (FP32) | B200 `flash-bluesv` (FP32) | **B200 `flash-bluesv` (FP16)** |
 |---:|---:|---:|---:|---:|---:|---:|
-| **31** | 2.15B | 8 GiB | 16 GiB | `0.8877 s` | `0.4628 s` (**1.92×**) | **`0.2258 s`** (**3.93×**) |
-| **32** | 4.29B | 16 GiB | 32 GiB | `1.8459 s` | `1.0717 s` (**1.72×**) | **`0.4629 s`** (**3.99×**) |
-| **33** | 8.59B | 32 GiB | 64 GiB | `3.7829 s` | `1.9545 s` (**1.94×**) | **`0.9806 s`** (**3.86×**) |
-| **34** | 17.18B | 64 GiB | 128 GiB | `7.8764 s` | `4.2439 s` (**1.86×**) | **`2.0973 s`** (**3.76×**) |
-| **35** | **34.36B** | **128 GiB** | *256 GiB* | *OOM* | *OOM* | **`4.8607 s`** *(16 stages)* |
+| **31** | 2.15B | 8 GiB | 16 GiB | `0.8877 s` | `0.4628 s` (**1.92×**) | **`0.2278 s`** (**3.90×**) |
+| **32** | 4.29B | 16 GiB | 32 GiB | `1.8459 s` | `1.0717 s` (**1.72×**) | **`0.4654 s`** (**3.97×**) |
+| **33** | 8.59B | 32 GiB | 64 GiB | `3.7829 s` | `1.9545 s` (**1.94×**) | **`1.0264 s`** (**3.69×**) |
+| **34** | 17.18B | 64 GiB | 128 GiB | `7.8764 s` | `4.2439 s` (**1.86×**) | **`1.8612 s`** (**4.23×**) |
+| **35** | **34.36B** | **128 GiB** | *256 GiB* | *OOM* | *OOM* | **`4.8291 s`** *(16 stages)* |
 
 ---
 
@@ -84,9 +84,9 @@ FP16 stores the state vector as scaled `half2` (`S = 2^min(14, n//2)` keeps ampl
 | `randcirc n=16, d=10` | `0.999998` | `1.61e-06` | `0.0006` | `4.7383` (`4.7385`) |
 | `randcirc n=20, d=100` | `0.999981` | `1.87e-05` | `0.0022` | `1.0000` (`1.0000`) |
 | `randcirc n=26, d=100` | `0.999976` | `2.44e-05` | `0.0025` | `1.0007` (`1.0007`) |
-| `randcirc n=28, d=100` *(268.4M amps)* | **`0.999973`** | **`2.71e-05`** | **`0.0026`** | **`1.0005` (`1.0006`)** |
+| `randcirc n=28, d=100` *(268.4M amps)* | **`0.999983`** | **`1.66e-05`** | **`0.0021`** | **`1.0006` (`1.0006`)** |
 
-*When to use FP16:* Ideal for random circuit sampling (XEB), hardware/MPS validation, and 34-qubit single-GPU runs where 99.997%+ fidelity and ~0.26% TVD are far tighter than experimental or tensor-network noise. Use `precision="single"` or `"double"` for high-precision phase estimation or quantum chemistry.
+*When to use FP16:* Ideal for random circuit sampling (XEB), hardware/MPS validation, and 34–35-qubit single-GPU runs where 99.998%+ fidelity and ~0.21% TVD are far tighter than experimental or tensor-network noise. Use `precision="single"` or `"double"` for high-precision phase estimation or quantum chemistry.
 
 ---
 
@@ -95,7 +95,7 @@ FP16 stores the state vector as scaled `half2` (`S = 2^min(14, n//2)` keeps ampl
 1. **Commutation-Aware Sub-Cube Partitioning (`partitioner.py`):**
    Partitions fused gates into `k`-qubit sub-cubes (`k = 13`–`15`, i.e., `8,192–32,768` amplitudes resident in shared memory), cutting global HBM passes by **~7×–10×** on random brickwork (`357 → 37–52` stages) and **~20×** on QFT (`110 → 5` stages).
 2. **Native Ampere & Blackwell Tensor Core Kernels (`kernels.py`):**
-   - **Blackwell (`sm_100a`, B200):** Uses 5th-gen `tcgen05.mma.cta_group::1.kind::f16` in **TS mode** — operand `A` is written directly from registers into **Tensor Memory (TMEM)** via `tcgen05.st`, eliminating `smem_A` and cutting SMEM traffic **2.05×** (`0 B` spill). In FP16 mode, all 512 TMEM columns are double-buffered so packing and storing overlap directly with asynchronous `tcgen05.mma` execution (**243 TFLOP/s** on 4Q).
+   - **Blackwell (`sm_100a`, B200):** Uses 5th-gen `tcgen05.mma.cta_group::1.kind::f16` in **TS mode** — operand `A` is written directly from registers into **Tensor Memory (TMEM)** via `tcgen05.st`, eliminating `smem_A` and cutting SMEM traffic **2.05×** (`0 B` spill). In FP16 mode, all 512 TMEM columns are double-buffered to execute fused **6-qubit (`64×64`, `m128n128k16`)** unitaries at **812 TFLOP/s** (automatically switching to 4-qubit fusion at `n ≥ 35` to minimize HBM passes on 128 GiB state vectors).
    - **Ampere/Hopper (`sm_80–sm_90`, A100):** Uses zero-spill 2-way Ozaki Gauss `mma.sync.m16n8k16` for FP32 (`50.5` eff. TFLOP/s) and IEEE-754 exact `mma.sync.m8n8k4` DMMA for FP64 (`19.6` TFLOP/s on A100, `38.3` TFLOP/s on B200).
 3. **Diagonal-Preserving Super-Ops (QFT & QAOA):**
    Fuses entire layers of diagonal/controlled-phase gates into shared-memory cached `OP_DIAG_SUPER` and parity-table `OP_ZZ_LAYER` passes.

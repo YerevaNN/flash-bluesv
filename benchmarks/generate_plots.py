@@ -195,7 +195,7 @@ sp_a100_64 = [
 sp_b200_16 = [
     0.0,
     b200_base_32[("randcirc", 30, 100)]["run_s"] / b200_flash_16[("randcirc", 30, 100)]["run_s"],
-    1.9192 / 0.4743,
+    1.8459 / 0.4654,
     0.0,
     0.0,
 ]
@@ -236,7 +236,7 @@ ax2.set_title("Same-GPU Speedup Across Circuit Families", fontsize=11.5, fontwei
 ax2.grid(True, axis="x", color="#E2E8F0", linewidth=0.8, zorder=1)
 ax2.spines["top"].set_visible(False); ax2.spines["right"].set_visible(False)
 ax2.legend(loc="lower right", frameon=True, facecolor="white", edgecolor="#E2E8F0", fontsize=8.3)
-ax2.text(0.01, -0.15, "*n=32 requires 16–64 GiB (OOM on A100-40GB); B200 FP16 scales to n=35 (128 GiB) in 4.86 s.",
+ax2.text(0.01, -0.15, "*n=32 requires 16–64 GiB (OOM on A100-40GB); B200 FP16 scales to n=35 (128 GiB) in 4.83 s.",
          transform=ax2.transAxes, fontsize=7.9, color="#64748B")
 
 fig.tight_layout()
