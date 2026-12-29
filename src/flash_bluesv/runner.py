@@ -1,3 +1,5 @@
+# Required Notice: Copyright 2026 YerevaNN (https://yerevann.com)
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Unified FlashCirqRunner: IO-aware sub-cube Tensor Core megakernel simulator.
 
 Automatically selects the optimal backend for the current GPU and circuit:

@@ -1,3 +1,5 @@
+# Required Notice: Copyright 2026 YerevaNN (https://yerevann.com)
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Gate classification, commutation-aware DAG sub-cube partitioning, and Tensor Core matrix packers."""
 
 from __future__ import annotations

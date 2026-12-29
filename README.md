@@ -1,6 +1,8 @@
 # flash-bluesv
 
-**IO-aware sub-cube Tensor Core megakernels accelerating [BlueQubit's `bluesv`](https://github.com/BlueQubitDev/bluesv) quantum state-vector simulator on NVIDIA A100 (Ampere) and B200 (Blackwell).**
+[![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/License-PolyForm_Noncommercial_1.0.0-blue.svg)](LICENSE)
+
+**Source-available IO-aware sub-cube Tensor Core megakernels accelerating [BlueQubit's `bluesv`](https://github.com/BlueQubitDev/bluesv) quantum state-vector simulator on NVIDIA A100 (Ampere) and B200 (Blackwell).**
 
 Just as FlashAttention keeps attention tiles resident in SRAM to eliminate HBM round-trips and feed Tensor Cores directly, `flash-bluesv` partitions quantum circuits into **shared-memory / Tensor-Memory (TMEM) resident sub-cubes** and executes fused 4-qubit unitaries on **Ampere `mma.sync`** and **Blackwell `tcgen05.mma`** Tensor Cores.
 
@@ -102,11 +104,24 @@ FP16 stores the state vector as scaled `half2` (`S = 2^min(14, n//2)` keeps ampl
 
 ---
 
+## Supported GPUs & Precision Modes
+
+| GPU Architecture | Tested Hardware | Supported Precisions | Tensor Core Backend |
+|---|---|---|---|
+| **Ampere / Hopper** (`sm_80`–`sm_90`) | `1× NVIDIA A100-SXM4-40GB` | `"double"` (FP64), `"single"` (FP32) | `mma.sync` (`m8n8k4` DMMA, 2-slice Ozaki `m16n8k16`) |
+| **Blackwell** (`sm_100a`) | `1× NVIDIA B200-183GB` | `"double"` (FP64), `"single"` (FP32), `"half"` (FP16) | `tcgen05.mma` + TMEM (`m128n128k16` 6Q FP16, `m64n64k16` Ozaki FP32, DMMA FP64) |
+
+*Requirements:* Linux with NVIDIA CUDA 12.x (`cupy-cuda12x>=13.0`), Python ≥ 3.10. Blackwell `precision="half"` requires CUDA 12.8+ / NVRTC with `sm_100a` support and `n ≥ 13` qubits.
+
 ## Installation & Quickstart
 
 ```bash
+# 1. Install external upstream bluesv (Apache-2.0)
 pip install git+https://github.com/BlueQubitDev/bluesv.git
+
+# 2. Install flash-bluesv (add [plots] to regenerate README figures)
 pip install -e .
+# or: pip install -e ".[plots]"
 ```
 
 ```python
@@ -125,9 +140,10 @@ state_vector = runner.apply_all()  # for precision="half", call runner.to_comple
 ### Run Accuracy Tests & Benchmarks
 
 ```bash
-# Verify accuracy against unmodified bluesv
+# Verify accuracy against unmodified bluesv (9-circuit suite)
 python benchmarks/verify_and_bench.py --precision single --verify-only
 python benchmarks/verify_and_bench.py --precision double --verify-only
+python benchmarks/verify_and_bench.py --precision half --verify-only  # Blackwell (B200) only
 
 # Run full benchmark suite
 python benchmarks/verify_and_bench.py --precision single --out results/my_gpu_fp32.json
@@ -154,9 +170,14 @@ flash-bluesv/
 ├── results/                 # Raw A100 & B200 benchmark JSONs
 ├── assets/                  # Publication figures embedded in this README
 ├── pyproject.toml
-└── LICENSE                  # Apache-2.0
+├── NOTICE                   # Required copyright & upstream attribution notice
+└── LICENSE                  # PolyForm Noncommercial 1.0.0
 ```
 
 ## License
 
-Apache License 2.0 (see [LICENSE](LICENSE)). Built on top of [`BlueQubitDev/bluesv`](https://github.com/BlueQubitDev/bluesv) (Apache-2.0).
+`flash-bluesv` is **source-available** software (not open source). All YerevaNN-owned code in this repository is licensed under the **PolyForm Noncommercial License 1.0.0** (see [LICENSE](LICENSE) and [NOTICE](NOTICE)):
+
+- **Noncommercial use:** Free for academic research, personal study, non-profit organizations, and other noncommercial purposes permitted under the PolyForm Noncommercial License 1.0.0.
+- **Commercial use:** Available under a separate commercial license agreement with YerevaNN. For commercial licensing inquiries, please contact **partnerships@yerevann.com**.
+- **Upstream attribution:** `flash-bluesv` contains no copied upstream `bluesv` source files; it operates as a companion accelerator on top of external, unmodified [`BlueQubitDev/bluesv`](https://github.com/BlueQubitDev/bluesv), which is installed separately and remains licensed under the **Apache License 2.0**.

@@ -1,3 +1,5 @@
+# Required Notice: Copyright 2026 YerevaNN (https://yerevann.com)
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Benchmark circuit generators matching BlueQubit's bluesv benchmark suite."""
 import numpy as np
 import cirq

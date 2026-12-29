@@ -1,3 +1,5 @@
+# Required Notice: Copyright 2026 YerevaNN (https://yerevann.com)
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Verify machine-precision accuracy and benchmark FlashCirqRunner vs unmodified bluesv."""
 import argparse
 import json
@@ -16,8 +18,9 @@ from circuits import (
 
 
 def verify_accuracy(precision: str):
-    tol_max = 2e-5 if precision == "single" else 1e-12
-    tol_infid = 1e-4 if precision == "single" else 1e-12
+    ref_prec = "single" if precision == "half" else precision
+    tol_max = 2e-5 if precision == "single" else (1e-12 if precision == "double" else None)
+    tol_infid = 1e-4 if precision == "single" else (1e-12 if precision == "double" else 5e-3)
 
     cases = [
         ("randcirc_12_d10", 12, build_random_circuit(12, 10, seed=42)),
@@ -31,16 +34,20 @@ def verify_accuracy(precision: str):
         ("qv_20",           20, build_qv_circuit(20, depth=10, seed=42)),
     ]
 
+    if precision == "half":
+        cases = [c for c in cases if c[1] >= 13]
+
     print(f"\n=== Accuracy Verification (flash-bluesv, precision={precision}) ===", flush=True)
     for name, n, circ in cases:
-        base = BaselineCirqRunner(n, precision=precision, fusion_max_qubits=4)
+        base = BaselineCirqRunner(n, precision=ref_prec, fusion_max_qubits=4)
         base.compile(circ)
         sv_ref = base.apply_all()
         cp.cuda.Device().synchronize()
 
         flash = FlashCirqRunner(n, precision=precision)
         stages = flash.compile(circ)
-        sv_got = flash.apply_all()
+        sv_out = flash.apply_all()
+        sv_got = flash.to_complex64() if precision == "half" else sv_out
         cp.cuda.Device().synchronize()
 
         diff = sv_got - sv_ref
@@ -48,7 +55,7 @@ def verify_accuracy(precision: str):
         l2_err = float(cp.linalg.norm(diff).get())
         ov = cp.sum(cp.conj(sv_ref) * sv_got)
         infid = abs(1.0 - float(cp.abs(ov).get()) ** 2)
-        ok = (max_err <= tol_max) and (infid <= tol_infid)
+        ok = (infid <= tol_infid) and (tol_max is None or max_err <= tol_max)
         print(
             f"  [{'PASS' if ok else 'FAIL'}] {name:16s} | stages={len(stages):3d} | "
             f"max_err={max_err:.3e} | l2={l2_err:.3e} | infid={infid:.3e}",
@@ -57,10 +64,11 @@ def verify_accuracy(precision: str):
         assert ok, f"Accuracy check failed on {name}: max_err={max_err}, infid={infid}"
         del base, flash, sv_ref, sv_got, diff
         cp.get_default_memory_pool().free_all_blocks()
-    print("ALL 9 ACCURACY CHECKS PASSED!", flush=True)
+    print(f"ALL {len(cases)} ACCURACY CHECKS PASSED!", flush=True)
 
 
 def run_bench(precision: str, out_json: str, repeats: int = 3):
+    ref_prec = "single" if precision == "half" else precision
     results = []
     suites = (
         [("randcirc", n, d, build_random_circuit(n, d, seed=1234)) for n in (22, 26, 28, 30) for d in (10, 30, 50, 100)]
@@ -71,7 +79,7 @@ def run_bench(precision: str, out_json: str, repeats: int = 3):
 
     print(f"\n=== Benchmark: FlashCirqRunner vs bluesv ({precision}) ===", flush=True)
     for suite, n, d, circ in suites:
-        base = BaselineCirqRunner(n, precision=precision, fusion_max_qubits=4)
+        base = BaselineCirqRunner(n, precision=ref_prec, fusion_max_qubits=4)
         base.compile(circ)
         base.apply_all(); cp.cuda.Device().synchronize()
         base_times = []
@@ -112,7 +120,7 @@ def run_bench(precision: str, out_json: str, repeats: int = 3):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--precision", choices=["single", "double"], default="single")
+    ap.add_argument("--precision", choices=["single", "double", "half"], default="single")
     ap.add_argument("--verify-only", action="store_true")
     ap.add_argument("--skip-verify", action="store_true")
     ap.add_argument("--out", default="")

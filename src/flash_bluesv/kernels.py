@@ -1,3 +1,5 @@
+# Required Notice: Copyright 2026 YerevaNN (https://yerevann.com)
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """CUDA/PTX sub-cube megakernels for flash-bluesv (Ampere/Hopper mma.sync & Blackwell tcgen05.mma)."""
 
 from __future__ import annotations
